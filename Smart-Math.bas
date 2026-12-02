@@ -737,7 +737,7 @@ function getFuncsArray(byval nbF as integer ptr) as FuncItem ptr export
     ._pShKey = NULL
   end with
 
-  static as PFUNCPLUGINCMD pFuncs(MAX_PREC + 1) => { _
+  static as PFUNCPLUGINCMD pFuncs(0 to MAX_PREC) => { _
     @SetPrec0, @SetPrec1, @SetPrec2, @SetPrec3, @SetPrec4, _
     @SetPrec5, @SetPrec6, @SetPrec7, @SetPrec8, @SetPrec9 }
 
