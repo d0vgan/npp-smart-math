@@ -4,7 +4,8 @@
 #include once "windows.bi"
 #include once "Inc\MathParserRawResult.bi"
 
-const SMARTMATH_DECIMALS_MAX = 8
+' Max Precision, see also: MAX_PREC
+const SMARTMATH_DECIMALS_MAX = 9
 const SMARTMATH_RESULT_PREFIX = " = "
 const SMARTMATH_ERROR_PREFIX = " ! "
 

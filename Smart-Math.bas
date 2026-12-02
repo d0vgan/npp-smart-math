@@ -21,14 +21,14 @@ const TB_ICON_DARK_ID = 102
 const IDX_TOGGLEPLUGIN = 0
 const IDX_SEPARATOR1 = 1
 const IDX_PREC0 = 2
-const IDX_USETHOUSANDS = 11
-const IDX_COMPLEX = 12
-const IDX_SHOWERRORS = 13
-const IDX_SYNTAXHIGHLIGHT = 14
-const IDX_SEPARATOR2 = 15
-const IDX_DOCUMENTATION = 16
-const IDX_ABOUT = 17
-const NB_FUNC = 18
+const IDX_USETHOUSANDS = 12
+const IDX_COMPLEX = 13
+const IDX_SHOWERRORS = 14
+const IDX_SYNTAXHIGHLIGHT = 15
+const IDX_SEPARATOR2 = 16
+const IDX_DOCUMENTATION = 17
+const IDX_ABOUT = 18
+const NB_FUNC = 19
 const STYLE_BRACEBAD = 35
 const ANN_STYLE_DEFAULT = 0
 const ANN_STYLE_ERROR = 1
@@ -237,7 +237,7 @@ sub OrganizeMenu()
   dim as HMENU hSubMenuDecimal = CreatePopupMenu()
   dim as integer i
 
-  for i = 0 to 8
+  for i = 0 to MAX_PREC
     RemoveMenu(hMyMenu, funcItems(IDX_PREC0 + i)._cmdID, MF_BYCOMMAND)
     AppendMenu(hSubMenuDecimal, MF_STRING, funcItems(IDX_PREC0 + i)._cmdID, wstr(str(i)))
   next i
@@ -638,7 +638,7 @@ end sub
 sub SetPrecision(p as integer, byval saveConfig as boolean)
   Config_SetDecimalPlaces(p)
   dim as integer i
-  for i = 0 to 8
+  for i = 0 to MAX_PREC
     SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_PREC0 + i)._cmdID, 0)
   next i
   SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_PREC0 + p)._cmdID, 1)
@@ -656,6 +656,7 @@ sub SetPrec5 cdecl() : SetPrecision(5, TRUE) : end sub
 sub SetPrec6 cdecl() : SetPrecision(6, TRUE) : end sub
 sub SetPrec7 cdecl() : SetPrecision(7, TRUE) : end sub
 sub SetPrec8 cdecl() : SetPrecision(8, TRUE) : end sub
+sub SetPrec9 cdecl() : SetPrecision(9, TRUE) : end sub
 
 sub ToggleUseThousandsSep cdecl()
   dim as boolean enabled = not Config_GetUseThousandsSep()
@@ -736,13 +737,13 @@ function getFuncsArray(byval nbF as integer ptr) as FuncItem ptr export
     ._pShKey = NULL
   end with
 
-  static as PFUNCPLUGINCMD pFuncs(8) => { _
+  static as PFUNCPLUGINCMD pFuncs(MAX_PREC + 1) => { _
     @SetPrec0, @SetPrec1, @SetPrec2, @SetPrec3, @SetPrec4, _
-    @SetPrec5, @SetPrec6, @SetPrec7, @SetPrec8 }
+    @SetPrec5, @SetPrec6, @SetPrec7, @SetPrec8, @SetPrec9 }
 
   dim as integer i
   dim as wstring * 64 sTempName
-  for i = 0 to 8
+  for i = 0 to MAX_PREC
     sTempName = "Decimal places " & i
     with funcItems(IDX_PREC0 + i)
       ._itemName = sTempName

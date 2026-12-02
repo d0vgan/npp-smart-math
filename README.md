@@ -13,7 +13,7 @@
 *   **Variable Support:** Define variables (e.g., `base = 100`) and reference them in subsequent lines (e.g., `base * 1.15`).
 *   **Arrays:** Use array arguments and variables (e.g. `(1, 2, 3)*10` and `a = (pi/4, pi/2); sin(a)`).
 *   **Percentage Logic:** Intuitive handling of the `%` character (e.g., `500 + 21%`).
-*   **Customizable Precision:** Set result output from 0 to 8 decimal places via the plugin menu.
+*   **Customizable Precision:** Set result output from 0 to 9 decimal places via the plugin menu.
 *   **Hexadecimal, Octal and Binary Numbers:** SmartMath supports prefixes for hexadecimal numbers (`0x7F`), octal numbers (`0o15`) and binary numbers (`0b01001`). The output formatting functions `hex`, `oct` and `bin` are available.
 *   **Built-in Functions:** SmartMath supports most of the functions you usually find in calculators (e.g. `abs`, `sin`, `log`, `max` etc.).
 *   **User-Defined Functions:** Define your own functions (e.g. `f(x,y) = x**2 + y**2; f(5,6)`).

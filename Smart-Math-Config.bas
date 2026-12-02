@@ -42,7 +42,7 @@ end sub
 
 sub Config_SetDecimalPlaces(p as integer)
   if p < 0 then p = 0
-  if p > 8 then p = 8
+  if p > MAX_PREC then p = MAX_PREC
   storedDecimalPlaces = p
 end sub
 
@@ -202,7 +202,7 @@ sub Config_Load()
   ' Read-write settings...
   storedDecimalPlaces = GetPrivateProfileInt(INI_SECTION_SETTINGS, wstr("DecimalPlaces"), DECIMAL_PLACES_DEFAULT, iniFilePath)
   if storedDecimalPlaces < 0 then storedDecimalPlaces = 0
-  if storedDecimalPlaces > 8 then storedDecimalPlaces = 8
+  if storedDecimalPlaces > MAX_PREC then storedDecimalPlaces = MAX_PREC
   storedUseThousandsSep = (GetPrivateProfileInt(INI_SECTION_SETTINGS, wstr("UseThousandsSeparator"), USE_THOUSANDS_SEP_DEFAULT, iniFilePath) <> 0)
   storedSupportComplexNumbers = (GetPrivateProfileInt(INI_SECTION_SETTINGS, wstr("ComplexNumbers"), COMPLEX_NUMBERS_DEFAULT, iniFilePath) <> 0)
   storedShowErrors = (GetPrivateProfileInt(INI_SECTION_SETTINGS, wstr("ShowErrors"), SHOW_ERRORS_DEFAULT, iniFilePath) <> 0)

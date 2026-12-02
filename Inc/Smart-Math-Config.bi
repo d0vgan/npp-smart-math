@@ -3,6 +3,9 @@
 
 #include "windows.bi"
 
+' Max Precision, see also: SMARTMATH_DECIMALS_MAX and IDX_PREC0
+const MAX_PREC = 9
+
 ' Inicializa el gestor con el Handle de NPP (necesario para buscar rutas)
 declare sub Config_Init(hNpp as HWND)
 
