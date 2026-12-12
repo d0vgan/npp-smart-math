@@ -26,15 +26,41 @@ private function CrtLibm() as any ptr
   return h
 end function
 
+'' cdecl CRT sin/cos (not FB fsin/fcos). FailCrtLibmResolve / MakeNaN are defined later.
+declare function MakeNaN() as SmFloat
+declare sub FailCrtLibmResolve()
+
+private function ResolveCdeclLibm(byref symbol as string) as any ptr
+  dim h as any ptr = CrtLibm()
+  if h = 0 then return 0
+  return dylibsymbol(h, symbol)
+end function
+
 private function LibSin(byval x as SmFloat) as SmFloat
   static fn as function cdecl(byval as double) as double = 0
-  if fn = 0 then fn = dylibsymbol(CrtLibm(), "sin")
+  static resolveFailed as Boolean = FALSE
+  if fn = 0 andalso resolveFailed = FALSE then
+    fn = ResolveCdeclLibm("sin")
+    if fn = 0 then resolveFailed = TRUE
+  end if
+  if fn = 0 then
+    FailCrtLibmResolve()
+    return MakeNaN()
+  end if
   return fn(x)
 end function
 
 private function LibCos(byval x as SmFloat) as SmFloat
   static fn as function cdecl(byval as double) as double = 0
-  if fn = 0 then fn = dylibsymbol(CrtLibm(), "cos")
+  static resolveFailed as Boolean = FALSE
+  if fn = 0 andalso resolveFailed = FALSE then
+    fn = ResolveCdeclLibm("cos")
+    if fn = 0 then resolveFailed = TRUE
+  end if
+  if fn = 0 then
+    FailCrtLibmResolve()
+    return MakeNaN()
+  end if
   return fn(x)
 end function
 '' SM_FIXED_WIDTH_END
@@ -883,8 +909,8 @@ dim shared Parser_SupportComplexNumbers as Boolean = FALSE
 dim shared Parser_SupportTimeValues as Boolean = TRUE
 dim shared Parser_SupportLambdaFunctions as Boolean = TRUE
 '' Soft nest limit (UDF/lambda + expression-nest cousins) on the heap nest stack.
-const BOUND_EVAL_DEPTH_MAX as Integer = 128
-'' Physical UDF name-stack capacity (stress override may raise the soft limit above 128).
+const BOUND_EVAL_DEPTH_MAX as Integer = 96
+'' Physical UDF name-stack capacity (stress override may raise the soft limit above 96).
 const UDF_CALL_STACK_MAX as Integer = 2048
 '' Nest trampoline drive mode (replaces nestActive + nestSyntaxDriver combo).
 const NEST_DRIVE_IDLE as Integer = 0
@@ -921,6 +947,8 @@ type ParserSession
   functionVariableCount as Integer
 #endif
   evalDepth as Integer
+  '' Native parse recursion soft-cap for ``**`` spines (prefix ops are iterative).
+  nativeExprDepth as Integer
   udfCallStack(0 to UDF_CALL_STACK_MAX - 1) as String
   udfCallStackSp as Integer
   boundEvalDepth as Integer
@@ -928,8 +956,12 @@ type ParserSession
   nestYield as Boolean
   '' Temporary yield gate within EVAL/SYNTAX (FALSE during iif arm shape-check / in-nest syntax body).
   nestAllowYield as Boolean
-  nestPendingCallOffset as Integer
-  nestPendingCallOffsetValid as Boolean
+  '' Pending call-site wait offsets (stack): nested f(g()) must not overwrite the outer key.
+  nestPendingCallOffsetStack(0 to UDF_CALL_STACK_MAX - 1) as Integer
+  nestPendingCallOffsetSp as Integer
+  '' Soft-cap bookkeeping (dual counters; do not unify without retuning 95/96/97 smoke):
+  '' - nestEvalSlotCount: UDF + LAMBDA + EXPR frames on nestStack (ROOT/HO_CONT excluded).
+  '' - boundEvalDepth: UDF + LAMBDA nest pushes, plus idle EvaluateUserFunction bumps (no nest slot).
   '' Soft-limit slots currently on the nest stack (UDF/LAMBDA/EXPR only; O(1) vs full scan).
   nestEvalSlotCount as Integer
   validatingUserFunctionName as String
@@ -1173,6 +1205,10 @@ end function
 
 declare function ApplyTimeBinaryScalars(byref leftS as ScalarValue, byref rightS as ScalarValue, byval op as UByte, byref outV as EvalValue) as Boolean
 declare function FormatComplexScalarValue(byref sv as ScalarValue) as String
+declare function TryFormatComplexScalarByRenderBase(byref sv as ScalarValue, byval renderBase as Integer, byval asUnsigned as Boolean, byref outText as String) as Boolean
+declare function TryAvgExactComplexFromSum(byref sumV as EvalValue, byval itemCount as SmInt, byref outV as EvalValue) as Boolean
+declare function TryFormatComplexScalarForRender(byref sv as ScalarValue, byval renderBase as Integer, byval renderUnsigned as Boolean, byref outText as String) as Boolean
+declare function TryFoldExactComplexCartesian(args() as EvalValue, byval op as UByte, byref outV as EvalValue) as Boolean
 declare function ApplyUnaryComplexSupportScalars(byval fnId as Integer, byref scalarV as ScalarValue, byref outV as EvalValue) as Boolean
 declare function ApplyUnaryComplexTrigById(byval fnId as Integer, byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat) as Boolean
 declare function TryApplyUnaryComplexMathOverlay(byval fnId as Integer, byref scalarV as ScalarValue, byref outV as EvalValue) as Boolean
@@ -1378,6 +1414,10 @@ end function
 private sub SetParseErrorById(byval id as ParseErrorId)
   dim msg as String = ParseErrorTextById(id)
   SetParseError(msg)
+end sub
+
+private sub FailCrtLibmResolve()
+  SetParseErrorById(PARSE_ERR_NUMERIC_ERROR_IN_EXPRESSION)
 end sub
 
 private sub AppendUniqueName(byref listText as String, byref n as String)
@@ -2052,6 +2092,16 @@ private function quickMult10(byval x as SmUInt) as SmUInt
   return (x shl 3) + (x shl 1)
 end function
 
+private sub AccumulateSmUIntDecimalDigit(byref acc as SmUInt, byval digit as Integer, byref overflow as Boolean, byval maxDiv10 as SmUInt, byval maxMod10 as Integer)
+  if overflow then exit sub
+  if (acc > maxDiv10) orelse (acc = maxDiv10 andalso digit > maxMod10) then
+    overflow = TRUE
+    acc = 0
+  else
+    acc = quickMult10(acc) + SmCUInt(digit)
+  end if
+end sub
+
 private function TryMult10OnceChecked(byval x as SmUInt, byref outV as SmUInt) as Boolean
   if x > (SM_UINT_MAX \ SmCUInt(10)) then return FALSE
   outV = quickMult10(x)
@@ -2588,11 +2638,6 @@ end function
 
 private function UniqueHashKeyMix(byval h1 as SmUInt, byval h2 as SmUInt) as SmUInt
   return h1 xor (h2 + &h9e3779b9u + (h1 shl 6) + (h1 shr 2))
-end function
-
-'' Combine real/imag float keys the same way as C++ CartesianKeyHash (unique complex path).
-private function UniqueHashKeyFromCartesian(byval re as SmFloat, byval im as SmFloat) as SmUInt
-  return UniqueHashKeyMix(UniqueHashKeyFromFloat(re), UniqueHashKeyFromFloat(im))
 end function
 
 '' Hash a real scalar: exact sign+magnitude when |shadow| >= 2^mantissa and metadata exists.
@@ -3233,71 +3278,6 @@ private function TryFormatScalarByRenderBase(byref sv as ScalarValue, byval rend
   end select
 end function
 
-'' Integer real & integer imaginary (exact or float-equal SmInt).
-private function TryFormatComplexScalarByRenderBase(byref sv as ScalarValue, byval renderBase as Integer, byval asUnsigned as Boolean, byref outText as String) as Boolean
-  if Parser_SupportComplexNumbers = FALSE then return FALSE
-  if ScalarHasNonzeroImaginaryPart(sv) = FALSE then return FALSE
-  if renderBase <> 16 andalso renderBase <> 8 andalso renderBase <> 2 andalso renderBase <> FB_RENDER_BASE_PLAIN_DEC then return FALSE
-
-  dim svRe as ScalarValue
-  svRe = sv
-  ScalarClearImag(svRe)
-  '' A negative real part renders as signed magnitude, not via a two's-complement SmUInt mirror.
-  if ScalarExactSmIntValid(svRe) andalso svRe.exactInt < 0 then ScalarSetExactSmUIntValid(svRe, FALSE)
-
-  dim imI as SmInt
-  if ScalarImagExactSmIntValid(sv) then
-    imI = sv.imagExactInt
-  elseif ScalarImagExactSmUIntValid(sv) then
-    if sv.imagExactUInt <= SM_INT_MAX_U then
-      imI = SmCInt(sv.imagExactUInt)
-    else
-      return FALSE
-    end if
-  else
-    dim ai as SmFloat = sv.imag
-    if TryGetExactSmIntFromFloat(ai, imI) = FALSE then return FALSE
-  end if
-
-  dim reStr as String
-  if TryFormatScalarByRenderBase(svRe, renderBase, asUnsigned, reStr) = FALSE then return FALSE
-
-  dim absIm as SmInt
-  dim negI as Boolean
-  if imI >= 0 then
-    absIm = imI
-    negI = FALSE
-  else
-    if imI = SM_INT_MIN then return FALSE
-    absIm = -imI
-    negI = TRUE
-  end if
-
-  dim tail as String
-  if absIm = 0 then '' Should not occur if ScalarHasNonzeroImaginaryPart
-    tail = FB_STR_I
-  elseif absIm = 1 then
-    tail = FB_STR_I
-  else
-    dim evMag as EvalValue
-    ValueSetSmInt(evMag, absIm)
-    '' Imaginary coefficient stays signed magnitude; unsigned applies to the real part only.
-    if TryFormatScalarByRenderBase(evMag.scalarValue, renderBase, FALSE, tail) = FALSE then return FALSE
-    tail = tail & FB_STR_I
-  end if
-
-  dim ar as SmFloat = svRe.scalar
-  if svRe.exactIntValid andalso svRe.exactInt = 0 then
-    if negI then outText = "-" & tail else outText = tail
-    return TRUE
-  elseif svRe.exactIntValid = FALSE andalso ar = 0.0 then
-    if negI then outText = "-" & tail else outText = tail
-    return TRUE
-  end if
-  if negI then outText = reStr & "-" & tail else outText = reStr & "+" & tail
-  return TRUE
-end function
-
 private function TryFormatScalarNonFiniteText(byval d as SmFloat, byref outText as String) as Boolean
   if IsNaNValue(d) then
     outText = "nan"
@@ -3454,141 +3434,6 @@ private function TryFormatRationalScalar(byref sv as ScalarValue, byref outText 
   return TRUE
 end function
 
-private function TryFormatComplexRationalScalar(byref sv as ScalarValue, byref outText as String) as Boolean
-  if (sv.flags and (SVF_RENDER_RATIONAL or SVF_IMAG_RENDER_RATIONAL)) = 0 _
-     andalso ScalarImagExactSmIntValid(sv) = FALSE then
-    return FALSE
-  end if
-  dim rePart as String = ""
-  if (sv.flags and SVF_RENDER_RATIONAL) <> 0 then
-    rePart = FormatRationalParts(sv.exactInt, sv.exactUInt)
-  elseif sv.exactIntValid then
-    if sv.exactInt <> 0 then rePart = ltrim(str(sv.exactInt))
-  elseif sv.scalar <> 0.0 then
-    return FALSE
-  end if
-  dim imTail as String = ""
-  if (sv.flags and SVF_IMAG_RENDER_RATIONAL) <> 0 then
-    dim rp as String = FormatRationalParts(sv.imagExactInt, sv.imagExactUInt)
-    if sv.imagExactUInt > 1 then
-      imTail = rp & "*i"
-    elseif sv.imagExactInt = 1 then
-      imTail = FB_STR_I
-    elseif sv.imagExactInt = -1 then
-      imTail = "-" & FB_STR_I
-    else
-      imTail = rp & FB_STR_I
-    end if
-  elseif ScalarImagExactSmIntValid(sv) then
-    dim ni as SmInt = sv.imagExactInt
-    if ni = 1 then
-      imTail = FB_STR_I
-    elseif ni = -1 then
-      imTail = "-" & FB_STR_I
-    elseif ni <> 0 then
-      imTail = ltrim(str(ni)) & FB_STR_I
-    end if
-  elseif ScalarHasNonzeroImaginaryPart(sv) then
-    return FALSE
-  end if
-  if imTail = "" then
-    if rePart = "" then rePart = "0"
-    outText = rePart
-    return TRUE
-  end if
-  if rePart = "" orelse rePart = "0" then
-    outText = imTail
-    return TRUE
-  end if
-  if left(imTail, 1) = "-" then
-    outText = rePart & imTail
-  else
-    outText = rePart & "+" & imTail
-  end if
-  return TRUE
-end function
-
-private function FormatComplexImagCoeffTail(byval ai as SmFloat, byref negUnit as Boolean) as String
-  negUnit = FALSE
-  if IsNaNValue(ai) then return "nan*" & FB_STR_I
-  if IsInfValue(ai) then
-    if ai < 0.0 then return "-" & FB_STR_INF & "*" & FB_STR_I
-    return FB_STR_INF & "*" & FB_STR_I
-  end if
-  dim coeffAbs as SmFloat = abs(ai)
-  if coeffAbs = 1.0 then
-    if ai < 0.0 then negUnit = TRUE
-    return FB_STR_I
-  end if
-  if ai < 0.0 then return "-" & FormatInexactFloatText(coeffAbs) & FB_STR_I
-  return FormatInexactFloatText(coeffAbs) & FB_STR_I
-end function
-
-private function FormatComplexImagCoeffTailFromScalar(byref sv as ScalarValue, byref negUnit as Boolean) as String
-  negUnit = FALSE
-  if ScalarImagExactSmIntValid(sv) then
-    dim ni as SmInt = sv.imagExactInt
-    if ni = 1 then
-      return FB_STR_I
-    elseif ni = -1 then
-      negUnit = TRUE
-      return FB_STR_I
-    elseif ni <> 0 then
-      return ltrim(str(ni)) & FB_STR_I
-    end if
-  elseif ScalarImagExactSmUIntValid(sv) andalso sv.imagExactUInt <= SM_INT_MAX_U then
-    dim ui as SmInt = SmCInt(sv.imagExactUInt)
-    if ui = 1 then return FB_STR_I
-    if ui = -1 then negUnit = TRUE: return FB_STR_I
-    return ltrim(str(ui)) & FB_STR_I
-  end if
-  dim ar as SmFloat
-  dim ai as SmFloat
-  ScalarLoadCartesian(sv, ar, ai)
-  return FormatComplexImagCoeffTail(ai, negUnit)
-end function
-
-private function TryFormatComplexScalarForRender(byref sv as ScalarValue, byval renderBase as Integer, byval renderUnsigned as Boolean, byref outText as String) as Boolean
-  if Parser_SupportComplexNumbers = FALSE orelse ScalarHasNonzeroImaginaryPart(sv) = FALSE then return FALSE
-  if renderBase = 0 orelse renderBase = 10 then
-    if TryFormatComplexRationalScalar(sv, outText) then return TRUE
-    outText = FormatComplexScalarValue(sv)
-    return TRUE
-  end if
-  return TryFormatComplexScalarByRenderBase(sv, renderBase, renderUnsigned, outText)
-end function
-
-private function AssembleComplexDecimalText(byref rePart as String, byref imagTail as String, byval negUnitImag as Boolean, byval reZero as Boolean) as String
-  if reZero then
-    if negUnitImag then return "-" & imagTail
-    return imagTail
-  end if
-  if negUnitImag then return rePart & "-" & imagTail
-  if left(imagTail, 1) = "-" then return rePart & imagTail
-  return rePart & "+" & imagTail
-end function
-
-private function FormatComplexScalarValue(byref sv as ScalarValue) as String
-  dim ratCx as String
-  if TryFormatComplexRationalScalar(sv, ratCx) then return ratCx
-  dim ar as SmFloat, ai as SmFloat
-  ScalarLoadCartesian(sv, ar, ai)
-  if IsNaNValue(ar) orelse IsNaNValue(ai) then return "nan"
-  dim rePart as String = FormatScalarRealPartPlain(sv)
-
-  dim negUnit as Boolean
-  dim tail as String = FormatComplexImagCoeffTailFromScalar(sv, negUnit)
-
-  dim reZero as Boolean = FALSE
-  if sv.exactIntValid andalso sv.exactInt = 0 then
-    reZero = TRUE
-  elseif sv.exactIntValid = FALSE andalso ar = 0.0 then
-    reZero = TRUE
-  end if
-
-  return AssembleComplexDecimalText(rePart, tail, negUnit, reZero)
-end function
-
 private function FormatScalarValueForText( _
   byref sv as ScalarValue, _
   byval renderBase as Integer, _
@@ -3648,7 +3493,17 @@ private function ValueToString(byref v as EvalValue) as String
   return s
 end function
 
+'' FreeBASIC StrPtr("") is NULL; keep a durable NUL so stream walks never deref NULL.
+private function NestStableEmptyZString() as ZString ptr
+  static emptyZ as ZString * 1
+  return @emptyZ
+end function
+
 private sub SkipSpaces()
+  if gSession.pStream = 0 then
+    gSession.pStream = NestStableEmptyZString()
+    exit sub
+  end if
   while (gSession.pStream[0] = CHAR_SPACE) orelse (gSession.pStream[0] = CHAR_TAB) orelse (gSession.pStream[0] = CHAR_LF) orelse (gSession.pStream[0] = CHAR_CR)
     gSession.pStream += 1
   wend
@@ -3712,6 +3567,7 @@ private function MatchKeywordOperator(byref kw as String) as Boolean
   dim p as UByte Ptr = cast(UByte Ptr, gSession.pStream)
   dim i as Integer
   for i = 0 to kwLen - 1
+    if p[i] = 0 then return FALSE
     dim c1 as UByte = ToLowerCaseChar(p[i])
     dim c2 as UByte = ToLowerCaseChar(kwPtr[i])
     if c1 <> c2 then return FALSE
@@ -3876,18 +3732,23 @@ end function
 
 '' Shared grow / find / shift for the variable table and the user-function table.
 #macro GrowCountedStorage(arr, cap, need)
-  if (need) <= (cap) then exit sub
-  dim newCap as Integer = (cap)
-  if newCap <= 0 then newCap = 8
-  while newCap < (need)
-    newCap *= 2
-  wend
-  if (cap) <= 0 then
-    redim arr(0 to newCap - 1)
-  else
-    redim preserve arr(0 to newCap - 1)
+  if (need) > (cap) then
+    dim newCap as Integer = (cap)
+    if newCap <= 0 then newCap = 8
+    while newCap < (need)
+      if newCap > (&h3FFFFFFF \ 2) then
+        newCap = (need)
+        exit while
+      end if
+      newCap *= 2
+    wend
+    if (cap) <= 0 then
+      redim arr(0 to newCap - 1)
+    else
+      redim preserve arr(0 to newCap - 1)
+    end if
+    (cap) = newCap
   end if
-  (cap) = newCap
 #endmacro
 
 #macro FindNamedStorageIndex(arr, count, nameText)
@@ -3906,9 +3767,14 @@ end function
   (count) -= 1
 #endmacro
 
-private sub EnsureVariableCapacity(byval need as Integer)
+private function EnsureVariableCapacity(byval need as Integer) as Boolean
+  if need < 0 orelse need > &h3FFFFFFF then
+    SetParseError(FB_STR_EXPRESSION_IS_TOO_LONG)
+    return FALSE
+  end if
   GrowCountedStorage(variables, variableCap, need)
-end sub
+  return variableCap >= need
+end function
 
 private sub ClearVariables()
   erase variables
@@ -3951,7 +3817,7 @@ private sub SetVariable(byref n as String, byref v as EvalValue)
     variables(i).value = v
     exit sub
   end if
-  EnsureVariableCapacity(variableCount + 1)
+  if EnsureVariableCapacity(variableCount + 1) = FALSE then exit sub
   variables(variableCount).name = n
   variables(variableCount).value = v
   variableCount += 1
@@ -3971,9 +3837,14 @@ private sub RemoveVariableByName(byref n as String)
   if idx >= 0 then RemoveVariableAtIndex(idx)
 end sub
 
-private sub EnsureUserFunctionCapacity(byval need as Integer)
+private function EnsureUserFunctionCapacity(byval need as Integer) as Boolean
+  if need < 0 orelse need > &h3FFFFFFF then
+    SetParseError(FB_STR_EXPRESSION_IS_TOO_LONG)
+    return FALSE
+  end if
   GrowCountedStorage(userFunctions, userFunctionCap, need)
-end sub
+  return userFunctionCap >= need
+end function
 
 private sub ClearUserFunctions()
   erase userFunctions
@@ -4051,6 +3922,7 @@ private function UdfBodyCallsDefinedFunction(byref bodyText as String, byref fnN
 end function
 
 declare function TryValidateUserFunctionBodyExpression(byref body as String, fnParams() as String, byref errText as String) as Boolean
+declare sub SetRecursiveUserFunctionCallError(byref fnName as String)
 
 private function UdfBodyIsEmptyTupleLiteral(byref body as string) as Boolean
   dim t as string = trim(body)
@@ -4066,11 +3938,38 @@ private function UdfBodyIsEmptyTupleLiteral(byref body as string) as Boolean
   return TRUE
 end function
 
+'' Shared empty-body rule for named defs, lambda finalize, and HO lambda push.
+private function BodyIsEffectivelyEmpty(byref body as string) as Boolean
+  return (len(trim(body)) = 0) orelse UdfBodyIsEmptyTupleLiteral(body)
+end function
+
+private function CountedStringArrayLen(arr() as string) as Integer
+  if ubound(arr) < lbound(arr) then return 0
+  return ubound(arr) - lbound(arr) + 1
+end function
+
+private function EvalArgCount(args() as EvalValue) as Integer
+  if ubound(args) < lbound(args) then return 0
+  return ubound(args) - lbound(args) + 1
+end function
+
+'' TRUE when a recursive call of this name was reported (error already set).
+private function UdfRecursionNameBlocked(byref fnName as String, byref lowNm as String) as Boolean
+  dim si as Integer
+  for si = 0 to gSession.udfCallStackSp - 1
+    if gSession.udfCallStack(si) = lowNm then
+      SetRecursiveUserFunctionCallError(fnName)
+      return TRUE
+    end if
+  next si
+  return FALSE
+end function
+
 private function TryValidateUserFunctionDefinition(byref fnName as String, fnParams() as String, byref body as String, byref errText as String) as Boolean
   if TryValidateUserFunctionDefinitionNames(fnName, fnParams(), errText) = FALSE then
     return FALSE
   end if
-  if len(trim(body)) = 0 orelse UdfBodyIsEmptyTupleLiteral(body) then
+  if BodyIsEffectivelyEmpty(body) then
     errText = FB_STR_FUNCTION_BODY_IS_EMPTY
     return FALSE
   end if
@@ -4091,7 +3990,7 @@ private sub SetUserFunction(byref n as String, params() as String, byref expr as
   RemoveVariableByName(n)
   dim idx as Integer = FindFunctionIndex(n)
   if idx < 0 then
-    EnsureUserFunctionCapacity(userFunctionCount + 1)
+    if EnsureUserFunctionCapacity(userFunctionCount + 1) = FALSE then exit sub
     idx = userFunctionCount
     userFunctionCount += 1
   end if
@@ -4113,20 +4012,10 @@ end sub
 declare function NestParseFrameBody() as EvalValue
 declare function NestEval() as EvalValue
 declare function NestRun(byref bodyText as String, byref outV as EvalValue) as Boolean
-declare function ParseLogicalOr() as EvalValue
-declare function ParseLogicalAnd() as EvalValue
-declare function ParseLogicalNot() as EvalValue
-declare function ParseComparison() as EvalValue
-declare function ParseBitwiseOr() as EvalValue
-declare function ParseBitwiseXor() as EvalValue
-declare function ParseBitwiseAnd() as EvalValue
-declare function ParseShift() as EvalValue
-declare function ParseAdditive() as EvalValue
-declare function ParseMultiplicative() as EvalValue
-declare function ParseLeftAssocBinary(byval kind as Integer, byval intLevelId as Integer) as EvalValue
-declare function ParseUnary() as EvalValue
-declare function ParsePostfixPercent() as EvalValue
-declare function ParsePower() as EvalValue
+declare function NestParseStopped() as Boolean
+declare function BoundEvalDepthMaxEffective() as Integer
+declare function NestAssertEvalSlotCountMatchesStack() as Boolean
+declare function ParsePrecedence(byval minPrec as Integer, byval operandMode as Integer) as EvalValue
 declare function ParseFactor() as EvalValue
 
 private function BuildUnknownNameErrorText(byref unknownVars as String, byref unknownFuncs as String) as String
@@ -4152,6 +4041,7 @@ private sub ApplyUnknownNameErrors()
 end sub
 
 private function SkipAsciiSpacesPtr(byval p as ZString ptr) as ZString ptr
+  if p = 0 then return NestStableEmptyZString()
   while p[0] = CHAR_SPACE orelse p[0] = CHAR_TAB
     p += 1
   wend
@@ -4161,6 +4051,7 @@ end function
 '' Space, tab, CR, and LF: the same set SkipSpaces uses. Statement recognizers must
 '' use this so a line break still sees ``=`` or ``(``.
 private function SkipParserSpacesPtr(byval p as ZString ptr) as ZString ptr
+  if p = 0 then return NestStableEmptyZString()
   while p[0] = CHAR_SPACE orelse p[0] = CHAR_TAB orelse p[0] = CHAR_LF orelse p[0] = CHAR_CR
     p += 1
   wend
@@ -4168,6 +4059,7 @@ private function SkipParserSpacesPtr(byval p as ZString ptr) as ZString ptr
 end function
 
 private function EndOfIdentTokenPtr(byval p as ZString ptr) as ZString ptr
+  if p = 0 then return NestStableEmptyZString()
   if IsIdentStartChar(asc(p[0])) = FALSE then return p
   p += 1
   while IsIdentChar(asc(p[0]))
@@ -4244,11 +4136,17 @@ private function PeekParenParamListThenColon(byval p as ZString ptr) as Boolean
 end function
 
 private function PeekRhsMayBeLambdaSyntaxAt(byval p as ZString ptr) as Boolean
-  p = SkipAsciiSpacesPtr(p)
-  if p[0] = CHAR_LPAREN then
+  '' Iterative leading-``(`` walk with the same soft-cap as nest depth (no native recursion).
+  dim depth as Integer = 0
+  dim maxDepth as Integer = BoundEvalDepthMaxEffective()
+  do
+    p = SkipAsciiSpacesPtr(p)
+    if p[0] <> CHAR_LPAREN then exit do
     if PeekParenParamListThenColon(p) then return TRUE
-    return PeekRhsMayBeLambdaSyntaxAt(p + 1)
-  end if
+    depth += 1
+    if depth >= maxDepth then return FALSE
+    p += 1
+  loop
   return PeekUnwrappedLambdaParamsThenColon(p)
 end function
 
@@ -4472,7 +4370,7 @@ private function ValidateBuiltinCallArity(byval fnId as Integer, byref fnName as
   dim maxArgs as Integer = 0
   GetBuiltinArity(fnId, minArgs, maxArgs)
   if minArgs < 0 then return TRUE
-  return ValidateCallArity(minArgs, maxArgs, ubound(args) + 1, fnName)
+  return ValidateCallArity(minArgs, maxArgs, EvalArgCount(args()), fnName)
 end function
 
 private sub SetScalarValuesError(byref fnName as String)
@@ -5018,10 +4916,6 @@ private sub SetFunctionBodyIsEmptyError()
   SetParseError(FB_STR_FUNCTION_BODY_IS_EMPTY)
 end sub
 
-private function InlineLambdaBodyIsEffectivelyEmpty(byref body as string) as Boolean
-  return (len(trim(body)) = 0) orelse UdfBodyIsEmptyTupleLiteral(body)
-end function
-
 private sub SetValidationError(byref errText as String)
   SetParseError(errText)
 end sub
@@ -5228,7 +5122,7 @@ private function TryParseSliceStepAfterColon(byref hasStep as Boolean, byref ste
     return TRUE
   end if
   stepValue = NestEval()
-  if gSession.parseError then
+  if NestParseStopped() then
     gSession.arrayIndexBracketDepth -= 1
     return FALSE
   end if
@@ -5268,7 +5162,7 @@ private function TryParseOpenedBracket( _
     gSession.pStream += 1
   else
     startValue = NestEval()
-    if gSession.parseError then
+    if NestParseStopped() then
       gSession.arrayIndexBracketDepth -= 1
       return FALSE
     end if
@@ -5300,7 +5194,7 @@ private function TryParseOpenedBracket( _
     if TryParseSliceStepAfterColon(hasStep, stepValue) = FALSE then return FALSE
   else
     stopValue = NestEval()
-    if gSession.parseError then
+    if NestParseStopped() then
       gSession.arrayIndexBracketDepth -= 1
       return FALSE
     end if
@@ -5461,18 +5355,53 @@ end function
 private function NestCanYield() as Boolean
   if gSession.nestDriveKind = NEST_DRIVE_IDLE orelse gSession.nestAllowYield = FALSE orelse NestDepth() <= 0 then return FALSE
   '' Runtime EVAL: no yield while shape-checking an iif unselected arm (gSession.syntaxCheckDepth > 0).
+  '' Yielding would drop syntaxCheckDepth before the child runs (indexing must stay stubbed).
   '' SYNTAX drive: idle NestRun of a syntax-check body still heap-nests under gSession.syntaxCheckDepth.
   if gSession.syntaxCheckDepth = 0 then return TRUE
   return gSession.nestDriveKind = NEST_DRIVE_SYNTAX
 end function
 
+'' True when parse must unwind: real error or nest trampoline yield (yield is not a parse failure).
+private function NestParseStopped() as Boolean
+  return gSession.parseError orelse gSession.nestYield
+end function
+
+'' Returns FALSE on Sp overflow (sets INTERNAL); caller must not set pushedWait.
+private function NestPushCallWaitOffset(byval off as Integer) as Boolean
+  if gSession.nestPendingCallOffsetSp >= UDF_CALL_STACK_MAX then
+    SetParseErrorById(PARSE_ERR_INTERNAL_EVAL_ERROR)
+    return FALSE
+  end if
+  gSession.nestPendingCallOffsetStack(gSession.nestPendingCallOffsetSp) = off
+  gSession.nestPendingCallOffsetSp += 1
+  return TRUE
+end function
+
 private function NestTakeCallWaitOffset() as Integer
-  if gSession.nestPendingCallOffsetValid then
-    dim off as Integer = gSession.nestPendingCallOffset
-    gSession.nestPendingCallOffsetValid = FALSE
-    return off
+  if gSession.nestPendingCallOffsetSp > 0 then
+    gSession.nestPendingCallOffsetSp -= 1
+    return gSession.nestPendingCallOffsetStack(gSession.nestPendingCallOffsetSp)
   end if
   return CInt(gSession.pStream - gSession.exprStart)
+end function
+
+private sub NestClearCallWaitOffsets()
+  gSession.nestPendingCallOffsetSp = 0
+end sub
+
+private sub NestDropCallWaitOffset()
+  if gSession.nestPendingCallOffsetSp > 0 then gSession.nestPendingCallOffsetSp -= 1
+end sub
+
+'' Debug/stress: nestEvalSlotCount must match counted kinds on nestStack.
+private function NestAssertEvalSlotCountMatchesStack() as Boolean
+  dim scanned as Integer = 0
+  dim i as Integer
+  for i = 0 to nestStack.Depth() - 1
+    dim frBase as NestFrameBase ptr = cast(NestFrameBase ptr, nestStack.At(i))
+    if frBase <> 0 andalso NestKindCountsTowardDepth(frBase->kind) then scanned += 1
+  next i
+  return scanned = gSession.nestEvalSlotCount
 end function
 
 private function NestTopBase() as NestFrameBase ptr
@@ -5565,7 +5494,8 @@ end sub
 private function NestNewRoot(byref bodyText as String, byval parentWaitOffset as Integer, byval fragLen as Integer) as NestRootFrame ptr
   dim fr as NestRootFrame ptr = new NestRootFrame
   NestInitBase(@fr->hdr, NEST_KIND_ROOT, parentWaitOffset, fragLen)
-  fr->bodyText = bodyText
+  '' Unique buffer: trampoline may NUL-punch via StrPtr; must not share userFunctions/caller storage.
+  fr->bodyText = left(bodyText, len(bodyText))
   fr->suppressTailHint = FALSE
   fr->captureLambdaCol = FALSE
   fr->params.pCount = 0
@@ -5577,7 +5507,7 @@ end function
 private function NestNewUdf(byref bodyText as String, byval parentWaitOffset as Integer) as NestUdfFrame ptr
   dim fr as NestUdfFrame ptr = new NestUdfFrame
   NestInitBase(@fr->hdr, NEST_KIND_UDF, parentWaitOffset, 0)
-  fr->bodyText = bodyText
+  fr->bodyText = left(bodyText, len(bodyText))
   fr->pushedUdfName = FALSE
   fr->params.pCount = 0
   fr->params.paramsBound = FALSE
@@ -5588,7 +5518,7 @@ end function
 private function NestNewLambda(byref bodyText as String, byval parentWaitOffset as Integer) as NestLambdaFrame ptr
   dim fr as NestLambdaFrame ptr = new NestLambdaFrame
   NestInitBase(@fr->hdr, NEST_KIND_LAMBDA, parentWaitOffset, 0)
-  fr->bodyText = bodyText
+  fr->bodyText = left(bodyText, len(bodyText))
   fr->suppressTailHint = FALSE
   fr->captureLambdaCol = FALSE
   fr->params.pCount = 0
@@ -5718,7 +5648,7 @@ private sub NestClearStack()
   loop
   gSession.nestEvalSlotCount = 0
   gSession.nestYield = FALSE
-  gSession.nestPendingCallOffsetValid = FALSE
+  NestClearCallWaitOffsets()
 end sub
 
 '' Pop a finished HO_CONT, memo its result into the parent (or leave as outResult if stack empty).
@@ -5727,7 +5657,7 @@ private function NestFinishHoAndMemo(byval fr as NestHoContFrame ptr, byref outR
   dim hoWait as Integer = fr->hdr.parentWaitOffset
   dim hoLen as Integer = fr->hdr.fragLen
   nestStack.Pop()
-  delete fr
+  NestDisposeFrame(@fr->hdr)
   if nestStack.Depth() > 0 then
     NestMemoStore(NestMemoOf(NestTopBase()), hoWait, hoLen, outResult)
     return TRUE
@@ -5736,8 +5666,8 @@ private function NestFinishHoAndMemo(byval fr as NestHoContFrame ptr, byref outR
 end function
 
 private sub NestSignalYield()
+  '' Yield is control flow, not a parse failure. Callers unwind via NestParseStopped().
   gSession.nestYield = TRUE
-  gSession.parseError = TRUE
 end sub
 
 private sub NestFillParamsState(byval params as NestParamsState ptr, paramNames() as string, byval paramBase as Integer, args() as EvalValue, byval argBase as Integer, byval pCount as Integer)
@@ -5815,43 +5745,63 @@ end sub
 
 '' Nested-expression gateway. On yield, returns a dummy EvalValue; the trampoline
 '' memo/reparse supplies the real child result. Call only from parse sites that
-'' the trampoline restarts. Leaf / yield-off paths run NestParseFrameBody in place.
+'' the trampoline restarts. Yield-off (iif shape-check) keeps OS recursion but
+'' charges nestEvalSlotCount so deep unselected arms still hit the soft-cap (1A).
 private function NestEval() as EvalValue
   dim outV as EvalValue
   ValueSetSmInt(outV, 0)
-  '' Syntax-check / non-yield regions keep recursive parse.
-  if NestCanYield() = FALSE then
-    return NestParseFrameBody()
-  end if
-  dim frBase as NestFrameBase ptr = NestTopBase()
-  dim off as Integer = CInt(gSession.pStream - gSession.exprStart)
-  dim memoLen as Integer = 0
-  if NestMemoFind(NestMemoOf(frBase), off, outV, memoLen) then
-    gSession.pStream = gSession.exprStart + off + memoLen
+
+  if NestCanYield() then
+    dim frBase as NestFrameBase ptr = NestTopBase()
+    dim off as Integer = CInt(gSession.pStream - gSession.exprStart)
+    dim memoLen as Integer = 0
+    if NestMemoFind(NestMemoOf(frBase), off, outV, memoLen) then
+      gSession.pStream = gSession.exprStart + off + memoLen
+      return outV
+    end if
+    dim fragLen as Integer = 0
+    dim startPtr as ZString ptr = gSession.pStream
+    NestAdvanceExprSpan(fragLen)
+    dim needsNest as Boolean = FALSE
+    dim si as Integer
+    for si = 0 to fragLen - 1
+      dim ch as Integer = startPtr[si]
+      if ch = CHAR_LPAREN orelse ch = CHAR_LBRACKET then
+        needsNest = TRUE
+        exit for
+      end if
+    next si
+    if needsNest = FALSE then
+      gSession.pStream = startPtr
+      return NestParseFrameBody()
+    end if
+    dim detail as String = ""
+    if NestTryPushExprSpan(startPtr, off, fragLen, detail) = FALSE then
+      return outV
+    end if
     return outV
   end if
-  dim fragLen as Integer = 0
-  dim startPtr as ZString ptr = gSession.pStream
-  NestAdvanceExprSpan(fragLen)
-  '' Leaf fragments (no call/group/index nesting) keep the current frame; only
-  '' real nest cousins need a heap frame. Scan bytes via pointer (not mid()).
-  dim needsNest as Boolean = FALSE
-  dim si as Integer
-  for si = 0 to fragLen - 1
-    dim ch as Integer = startPtr[si]
-    if ch = CHAR_LPAREN orelse ch = CHAR_LBRACKET then
-      needsNest = TRUE
+
+  '' Yield-off: recursive parse with soft-cap slot charge for nested structure.
+  dim fragLenOff as Integer = 0
+  dim startOff as ZString ptr = gSession.pStream
+  NestAdvanceExprSpan(fragLenOff)
+  dim needsNestOff as Boolean = FALSE
+  dim sj as Integer
+  for sj = 0 to fragLenOff - 1
+    dim chOff as Integer = startOff[sj]
+    if chOff = CHAR_LPAREN orelse chOff = CHAR_LBRACKET then
+      needsNestOff = TRUE
       exit for
     end if
-  next si
-  if needsNest = FALSE then
-    gSession.pStream = startPtr
-    return NestParseFrameBody()
-  end if
-  dim detail as String = ""
-  if NestTryPushExprSpan(startPtr, off, fragLen, detail) = FALSE then
-    return outV
-  end if
+  next sj
+  gSession.pStream = startOff
+  if needsNestOff = FALSE then return NestParseFrameBody()
+  dim detailOff as String = ""
+  if NestCheckNestSlots(detailOff) = FALSE then return outV
+  gSession.nestEvalSlotCount += 1
+  outV = NestParseFrameBody()
+  if gSession.nestEvalSlotCount > 0 then gSession.nestEvalSlotCount -= 1
   return outV
 end function
 
@@ -5874,6 +5824,14 @@ private function NestRunTrampoline(byref outV as EvalValue) as Boolean
     dim frBase as NestFrameBase ptr = NestTopBase()
     gSession.nestYield = FALSE
     gSession.parseError = FALSE
+    '' Each frame reparse is a fresh pass; drop wait-offsets left by a prior yield restart.
+    NestClearCallWaitOffsets()
+    if smBoundEvalDepthMaxOverride > 0 andalso NestAssertEvalSlotCountMatchesStack() = FALSE then
+      SetParseErrorById(PARSE_ERR_INTERNAL_EVAL_ERROR)
+      evalError = TRUE
+      NestClearStack()
+      exit do
+    end if
 
     '' sortby/filter continuation: drive next element or finalize; no body parse.
     if frBase->kind = NEST_KIND_HO_CONT then
@@ -5904,19 +5862,23 @@ private function NestRunTrampoline(byref outV as EvalValue) as Boolean
         exprTermPtr[0] = CHAR_NUL
         gSession.pStream = ef->bodyBase
       else
-        gSession.pStream = 0
+        '' Empty flyweight span: never leave pStream NULL (FB StrPtr("") is NULL).
+        gSession.pStream = NestStableEmptyZString()
       end if
     elseif frBase->kind = NEST_KIND_ROOT then
       dim rf as NestRootFrame ptr = cast(NestRootFrame ptr, frBase)
       gSession.pStream = StrPtr(rf->bodyText)
+      if gSession.pStream = 0 then gSession.pStream = NestStableEmptyZString()
       suppressTail = rf->suppressTailHint
       captureLamCol = rf->captureLambdaCol
     elseif frBase->kind = NEST_KIND_UDF then
       dim uf as NestUdfFrame ptr = cast(NestUdfFrame ptr, frBase)
       gSession.pStream = StrPtr(uf->bodyText)
+      if gSession.pStream = 0 then gSession.pStream = NestStableEmptyZString()
     else
       dim lf as NestLambdaFrame ptr = cast(NestLambdaFrame ptr, frBase)
       gSession.pStream = StrPtr(lf->bodyText)
+      if gSession.pStream = 0 then gSession.pStream = NestStableEmptyZString()
       suppressTail = lf->suppressTailHint
       captureLamCol = lf->captureLambdaCol
     end if
@@ -5951,11 +5913,11 @@ private function NestRunTrampoline(byref outV as EvalValue) as Boolean
     end if
 
     SkipSpaces()
-    if gSession.parseError = FALSE andalso gSession.pStream[0] = CHAR_SEMICOLON then
+    if NestParseStopped() = FALSE andalso gSession.pStream[0] = CHAR_SEMICOLON then
       gSession.pStream += 1
       SkipSpaces()
     end if
-    if gSession.parseError = FALSE andalso gSession.pStream[0] <> CHAR_NUL then
+    if NestParseStopped() = FALSE andalso gSession.pStream[0] <> CHAR_NUL then
       if frBase->kind = NEST_KIND_ROOT andalso gSession.nestDriveKind <> NEST_DRIVE_SYNTAX then
         if gSession.pStream[0] = CHAR_COMMA then
           SetParseErrorById(PARSE_ERR_UNEXPECTED_COMMA)
@@ -6037,6 +5999,11 @@ end function
 
 '' Bound ROOT trampoline: params + optional suppress/capture flags (UDF/lambda idle entry).
 private function NestRunBound(byref bodyText as String, paramNames() as string, byval paramBase as Integer, args() as EvalValue, byval argBase as Integer, byval pCount as Integer, byval suppressTailHint as Boolean, byval captureLambdaCol as Boolean, byref outV as EvalValue) as Boolean
+  '' Fresh ROOT only: never NestClearStack under a live trampoline (SYNTAX idle NestRun is OK).
+  if NestDepth() > 0 then
+    SetParseErrorById(PARSE_ERR_INTERNAL_EVAL_ERROR)
+    return TRUE
+  end if
   NestClearStack()
   dim fr as NestRootFrame ptr = NestNewRoot(bodyText, 0, len(bodyText))
   fr->suppressTailHint = suppressTailHint
@@ -6055,8 +6022,19 @@ end function
 
 '' Evaluate from gSession.pStream through end of gSession.rootInputExpr via NestRun; advance gSession.pStream to end on return.
 private function NestRunFromStreamToEnd(byref outV as EvalValue) as Boolean
+  SkipSpaces()
+  if gSession.pStream = 0 orelse gSession.pStream[0] = CHAR_NUL then
+    '' Empty assign/index RHS (``a=``, ``a[0]=``): match C++ unexpected-token, no NULL StrPtr crash.
+    SetParseErrorById(PARSE_ERR_UNEXPECTED_TOKEN)
+    return TRUE
+  end if
+  '' Map offsets inside the NestRun body copy back onto the root expression column.
+  dim rhsStartCol as Integer = CurrentParseErrorColumn()
   dim bodyText as String = *gSession.pStream
+  dim savedBase as Integer = gSession.errorBaseCol
+  gSession.errorBaseCol = rhsStartCol
   dim runErr as Boolean = NestRun(bodyText, outV)
+  gSession.errorBaseCol = savedBase
   dim root0 as ZString ptr = StrPtr(gSession.rootInputExpr)
   if root0 <> 0 then
     gSession.pStream = root0 + len(gSession.rootInputExpr)
@@ -6073,14 +6051,8 @@ private function EvaluateUserFunction(byref fnName as String, args() as EvalValu
   dim idx as Integer = FindFunctionIndex(fnName)
   if idx < 0 then return FALSE
 
-  dim pCount as Integer = 0
-  if ubound(userFunctions(idx).params) >= lbound(userFunctions(idx).params) then
-    pCount = ubound(userFunctions(idx).params) - lbound(userFunctions(idx).params) + 1
-  end if
-  dim aCount as Integer = 0
-  if ubound(args) >= lbound(args) then
-    aCount = ubound(args) - lbound(args) + 1
-  end if
+  dim pCount as Integer = CountedStringArrayLen(userFunctions(idx).params())
+  dim aCount as Integer = EvalArgCount(args())
   if pCount <> aCount then
     SetExactArgCountError(fnName, pCount, aCount)
     return TRUE
@@ -6089,13 +6061,7 @@ private function EvaluateUserFunction(byref fnName as String, args() as EvalValu
   if NestCheckEvalDepth(fnName) = FALSE then return TRUE
 
   dim lowNm as String = lcase(fnName)
-  dim si as Integer
-  for si = 0 to gSession.udfCallStackSp - 1
-    if gSession.udfCallStack(si) = lowNm then
-      SetRecursiveUserFunctionCallError(fnName)
-      return TRUE
-    end if
-  next si
+  if UdfRecursionNameBlocked(fnName, lowNm) then return TRUE
   if gSession.udfCallStackSp >= BoundEvalDepthMaxEffective() orelse gSession.udfCallStackSp >= UDF_CALL_STACK_MAX then
     SetParseErrorById(PARSE_ERR_USER_FUNCTION_CALL_STACK_OVERFLOW)
     return TRUE
@@ -6117,40 +6083,6 @@ private function EvaluateUserFunction(byref fnName as String, args() as EvalValu
   dim evalError as Boolean = EvaluateBoundBody(userFunctions(idx).params(), 0, args(), 0, pCount, userFunctions(idx).expr, FALSE, FALSE, outV)
   gSession.boundEvalDepth -= 1
   gSession.udfCallStackSp -= 1
-  if evalError then gSession.parseError = TRUE
-  return TRUE
-end function
-
-private function EvaluateInlineLambda(fnParams() as string, byref lambdaBodyTxt as string, args() as EvalValue, byref outV as EvalValue) as Boolean
-  dim pCount as Integer = 0
-  if ubound(fnParams) >= lbound(fnParams) then pCount = ubound(fnParams) - lbound(fnParams) + 1
-  dim aCount as Integer = 0
-  if ubound(args) >= lbound(args) then aCount = ubound(args) - lbound(args) + 1
-  dim lamErrName as string = "lambda"
-  if pCount <> aCount then
-    SetExactArgCountError(lamErrName, pCount, aCount)
-    return TRUE
-  end if
-  if InlineLambdaBodyIsEffectivelyEmpty(lambdaBodyTxt) then
-    SetFunctionBodyIsEmptyError()
-    return TRUE
-  end if
-
-  if NestCheckEvalDepth(lamErrName) = FALSE then return TRUE
-
-  if NestCanYield() then
-    dim waitOff as Integer = NestTakeCallWaitOffset()
-    if NestTryResumeMemoAt(waitOff, outV) then return TRUE
-    if NestPushLambdaFrame(lambdaBodyTxt, fnParams(), lbound(fnParams), args(), lbound(args), pCount, waitOff, TRUE, TRUE) = FALSE then
-      return TRUE
-    end if
-    return TRUE
-  end if
-
-  '' Idle ROOT trampoline (sortby/filter HO normally NestPushLambdaFrame instead).
-  gSession.boundEvalDepth += 1
-  dim evalError as Boolean = EvaluateBoundBody(fnParams(), lbound(fnParams), args(), lbound(args), pCount, lambdaBodyTxt, TRUE, TRUE, outV)
-  gSession.boundEvalDepth -= 1
   if evalError then gSession.parseError = TRUE
   return TRUE
 end function
@@ -6295,7 +6227,6 @@ private sub RawCartesianAssignReducedRational(byval num as SmInt, byval den as S
     outC.ratDen = d
   end if
 end sub
-
 
 private function TryLcmSmUInt(byval a as SmUInt, byval b as SmUInt, byref outL as SmUInt) as Boolean
   if a = SmCUInt(0) orelse b = SmCUInt(0) then
@@ -6933,7 +6864,6 @@ private sub calcRoundingFn(byval fnId as Integer, byref scalarV as ScalarValue, 
   end if
 end sub
 
-declare sub ScalarSnapComplexNearZeroAxis(byref zr as SmFloat, byref zi as SmFloat)
 declare sub ScalarPrincipalLnCartesian(byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
 
 private function ApplyAbsScalarValue(byref scalarV as ScalarValue, byref outV as EvalValue) as Boolean
@@ -6970,109 +6900,35 @@ declare sub ApplyUnarySqrtEval(byref scalarV as ScalarValue, byref outV as EvalV
 declare sub ApplyComplexCaretPrincipalEval(byref leftS as ScalarValue, byref rightS as ScalarValue, byref outV as EvalValue)
 declare function TryApplyExactComplexCartesianBinary(byref leftS as ScalarValue, byref rightS as ScalarValue, byval op as UByte, byref outV as EvalValue) as Boolean
 
-private function TryApplyUnaryComplexMathOverlay(byval fnId as Integer, byref scalarV as ScalarValue, byref outV as EvalValue) as Boolean
-  if Parser_SupportComplexNumbers = FALSE then return FALSE
-  dim arU as SmFloat = 0.0
-  dim aiU as SmFloat = 0.0
-  ScalarLoadCartesian(scalarV, arU, aiU)
-  dim x as SmFloat = arU
-  if ScalarHasNonzeroImaginaryPart(scalarV) then
-      if fnId = FUNC_SQRT orelse fnId = FUNC_SQR then
-        if IsNaNValue(arU) orelse IsNaNValue(aiU) then
-          ValueSetScalarComplexFromFloats(outV, MakeNaN(), MakeNaN())
-          return TRUE
-        end if
-        if fnId = FUNC_SQR then
-          if TryApplyExactComplexCartesianBinary(scalarV, scalarV, CHAR_ASTERISK, outV) then return TRUE
-          ValueSetScalarComplexFromFloats(outV, arU * arU - aiU * aiU, 2.0 * arU * aiU)
-          return TRUE
-        end if
-        if fnId = FUNC_SQRT then
-          ApplySqrtComplexPrincipalUnary(scalarV, outV)
-          return TRUE
-        end if
-      elseif fnId = FUNC_EXP then
-        if IsNonFiniteValue(arU) orelse IsNonFiniteValue(aiU) then
-          ValueSetScalarComplexFromFloats(outV, MakeNaN(), MakeNaN())
-          return TRUE
-        end if
-        if IsTrigRadiansInRange(aiU) = FALSE then
-          ValueSetScalarComplexFromFloats(outV, MakeNaN(), MakeNaN())
-          return TRUE
-        end if
-        dim ea as SmFloat = exp(arU)
-        dim prE as SmFloat = ea * CalcCos(aiU)
-        dim piE as SmFloat = ea * CalcSin(aiU)
-        ScalarSnapComplexNearZeroAxis(prE, piE)
-        ValueSetScalarComplexFromFloats(outV, prE, piE)
-        return TRUE
-      elseif fnId = FUNC_LN orelse fnId = FUNC_LOG10 then
-        dim lr as SmFloat, li as SmFloat
-        ScalarPrincipalLnCartesian(arU, aiU, lr, li)
-        if fnId = FUNC_LN then
-          ValueSetScalarComplexFromFloats(outV, lr, li)
-        else
-          dim invL10 as SmFloat = 1.0 / log(10.0)
-          ValueSetScalarComplexFromFloats(outV, lr * invL10, li * invL10)
-        end if
-        return TRUE
-      elseif (fnId = FUNC_SIN) orelse (fnId = FUNC_COS) orelse (fnId = FUNC_TAN) orelse _
-             (fnId = FUNC_ASIN) orelse (fnId = FUNC_ACOS) orelse (fnId = FUNC_ATAN) orelse _
-             (fnId = FUNC_SINH) orelse (fnId = FUNC_COSH) orelse (fnId = FUNC_TANH) orelse _
-             (fnId = FUNC_ACOSH) orelse (fnId = FUNC_ASINH) orelse (fnId = FUNC_ATANH) then
-        dim crT as SmFloat, ciT as SmFloat
-        if ApplyUnaryComplexTrigById(fnId, arU, aiU, crT, ciT) then
-          ValueSetScalarComplexFromFloats(outV, crT, ciT)
-          return TRUE
-        end if
-      end if
-    return FALSE
-  end if
-  if (fnId = FUNC_LN orelse fnId = FUNC_LOG10) then
-    if IsNonFiniteValue(x) = FALSE then
-      if x < 0.0 then
-        dim lr0 as SmFloat
-        dim li0 as SmFloat
-        if fnId = FUNC_LN then
-          lr0 = log(-x)
-          li0 = FB_PI_VAL
-        else
-          lr0 = LibLog10(-x)
-          li0 = FB_PI_VAL / log(10.0)
-        end if
-        ScalarSnapComplexNearZeroAxis(lr0, li0)
-        ValueSetScalarComplexFromFloats(outV, lr0, li0)
-        return TRUE
-      elseif x = 0.0 then
-        dim lrZ as SmFloat, liZ as SmFloat
-        ScalarPrincipalLnCartesian(0.0, 0.0, lrZ, liZ)
-        if fnId = FUNC_LN then
-          ValueSetScalarComplexFromFloats(outV, lrZ, liZ)
-        else
-          dim invL10z as SmFloat = 1.0 / log(10.0)
-          ValueSetScalarComplexFromFloats(outV, lrZ * invL10z, liZ * invL10z)
-        end if
-        return TRUE
-      end if
-    end if
-  end if
-  if IsNonFiniteValue(x) = FALSE then
-    dim outOfRealDomain as Boolean = FALSE
-    if ((fnId = FUNC_ASIN) orelse (fnId = FUNC_ACOS) orelse (fnId = FUNC_ATANH)) andalso abs(x) > 1.0 then
-      outOfRealDomain = TRUE
-    elseif fnId = FUNC_ACOSH andalso x < 1.0 then
-      outOfRealDomain = TRUE
-    end if
-    if outOfRealDomain then
-      dim crD as SmFloat, ciD as SmFloat
-      if ApplyUnaryComplexTrigById(fnId, x, 0.0, crD, ciD) then
-        ValueSetScalarComplexFromFloats(outV, crD, ciD)
-        return TRUE
-      end if
-    end if
-  end if
-  return FALSE
-end function
+declare sub ValueSetTrigSnapMaybeExact(byref outV as EvalValue, byval r as SmFloat)
+declare function MapUnaryEvalValueById(byval fnId as Integer, byref inV as EvalValue, byref outV as EvalValue) as Boolean
+declare sub ValueFromTimeMs(byval ms as SmInt, byval fnId as Integer, byref outV as EvalValue)
+declare function MapTimeUnitOverArray(byref fnName as String, byref arrV as EvalValue, byval fnId as Integer, byref outV as EvalValue) as Boolean
+declare function TryNormalizeUnaryScalarInput(byref inV as EvalValue, byref outScalarV as EvalValue) as Boolean
+declare function TryCartFromPolarScalars(byval rMag as SmFloat, byval rAng as SmFloat, byref outV as EvalValue) as Boolean
+declare function TryBuiltinPolarCart(byval fnId as Integer, byref fnName as String, args() as EvalValue, byref outV as EvalValue) as Boolean
+declare function ApplyUnaryFunction(byref fn as String, byref v as EvalValue, byref outV as EvalValue) as Boolean
+declare function TryQuotExactSmInt(byval num as SmInt, byval den as SmInt, byref quo as SmInt) as Boolean
+declare function TryQuotExactSmUInt(byval num as SmUInt, byval den as SmUInt, byref quo as SmUInt) as Boolean
+declare function RelCloseFloat(byval a as SmFloat, byval b as SmFloat) as Boolean
+declare function TryRecoverReducedRationalFromFloatAbs(byval absFVal as SmFloat, byref outNum as SmInt, byref outDen as SmInt) as Boolean
+declare function TryPassExactAbsFloatFactorGates(byval floatV as SmFloat, byval strictAbsFAboveOne as Boolean) as Boolean
+declare function TryGetExactRoundedIntFromFloatResult(byval r as SmFloat, byval boundAbsResultTo2_53 as Boolean, byref outI as SmInt) as Boolean
+declare function TryVerifyExactIntFloatOpResidue(byval kind as ScalarExactKind, byval intSigned as SmInt, byval intUnsigned as SmUInt, byval floatV as SmFloat, byval resultSigned as SmInt, byval resultUnsigned as SmUInt, byval isMultiply as Boolean) as Boolean
+declare function TryVerifyExactIntFloatOpCrossMultiply(byval kind as ScalarExactKind, byval intSigned as SmInt, byval intUnsigned as SmUInt, byval floatV as SmFloat, byval resultSigned as SmInt, byval resultUnsigned as SmUInt, byval ratA as SmInt, byval ratB as SmInt, byval isMultiply as Boolean) as Boolean
+declare function TryPromoteExactIntFromFloatOp(byval kind as ScalarExactKind, byval intSigned as SmInt, byval intUnsigned as SmUInt, byval floatV as SmFloat, byval r as SmFloat, byval isMultiply as Boolean, byref outV as EvalValue) as Boolean
+declare function TryNearIntReciprocal(byval floatV as SmFloat, byval bound as SmFloat, byval useAbs as Boolean, byref outRounded as SmFloat) as Boolean
+declare function TryApplyExactIntFloatOpFromFloatSide(byval kind as ScalarExactKind, byval isMultiply as Boolean, byval intSigned as SmInt, byval intUnsigned as SmUInt, byval floatV as SmFloat, byval r as SmFloat, byref outV as EvalValue) as Boolean
+declare function TryApplyExactIntegerDivisionFromQuotient(byref leftS as ScalarValue, byref rightS as ScalarValue, byval r as SmFloat, byref outV as EvalValue) as Boolean
+declare function TryApplyExactIntegerMultiplicationFromProduct(byref leftS as ScalarValue, byref rightS as ScalarValue, byval r as SmFloat, byref outV as EvalValue) as Boolean
+declare function TryNegateEvalScalarUnary(byref v as EvalValue, byref outV as EvalValue) as Boolean
+declare function FactorialFloatFromInt(byval n as SmInt) as SmFloat
+declare function TryApplyExactSmUIntBinaryScalarOp(byval op as UByte, byval lu as SmUInt, byval ru as SmUInt, byref outV as EvalValue) as Boolean
+declare function TryApplyCheckedAddSubMulOrSignedSmUIntPromote(byval op as UByte, byval li as SmInt, byval ri as SmInt, byref outV as EvalValue) as Boolean
+
+declare function ArgScalarValueWalkNext(args() as EvalValue, byref argIdx as Integer, byref elemIdx as Integer, byref outV as ScalarValue) as Boolean
+
+#include once "MathParserComplex.bas"
 
 private sub ValueSetTrigSnapMaybeExact(byref outV as EvalValue, byval r as SmFloat)
   if IsNonFiniteValue(r) = FALSE then
@@ -7278,12 +7134,12 @@ private function TryBuiltinPolarCart(byval fnId as Integer, byref fnName as Stri
       dim nCart as Integer = ValueArrayLen(cartIn)
       if nCart = 1 then
         dim rOnly as SmFloat = cartIn.arr(lbound(cartIn.arr)).scalar
-        if TryCartFromPolarScalars(rOnly, 0.0, outV) = FALSE andalso gSession.parseError = FALSE then SetNumericErrorInFunction(fnName)
+        if TryCartFromPolarScalars(rOnly, 0.0, outV) = FALSE andalso NestParseStopped() = FALSE then SetNumericErrorInFunction(fnName)
         return TRUE
       elseif nCart = 2 then
         dim rMagA as SmFloat = cartIn.arr(lbound(cartIn.arr)).scalar
         dim rAngA as SmFloat = cartIn.arr(lbound(cartIn.arr) + 1).scalar
-        if TryCartFromPolarScalars(rMagA, rAngA, outV) = FALSE andalso gSession.parseError = FALSE then SetNumericErrorInFunction(fnName)
+        if TryCartFromPolarScalars(rMagA, rAngA, outV) = FALSE andalso NestParseStopped() = FALSE then SetNumericErrorInFunction(fnName)
         return TRUE
       end if
     end if
@@ -7298,7 +7154,7 @@ private function TryBuiltinPolarCart(byval fnId as Integer, byref fnName as Stri
       SetParseErrorById(PARSE_ERR_INCOMPATIBLE_OPERANDS)
       return TRUE
     end if
-    if TryCartFromPolarScalars(args(0).scalar, args(1).scalar, outV) = FALSE andalso gSession.parseError = FALSE then SetNumericErrorInFunction(fnName)
+    if TryCartFromPolarScalars(args(0).scalar, args(1).scalar, outV) = FALSE andalso NestParseStopped() = FALSE then SetNumericErrorInFunction(fnName)
     return TRUE
   end if
   return FALSE
@@ -7307,574 +7163,6 @@ end function
 private function ApplyUnaryFunction(byref fn as String, byref v as EvalValue, byref outV as EvalValue) as Boolean
   dim fnId as Integer = TryFindBuiltinFunctionId(fn)
   return MapUnaryEvalValueById(fnId, v, outV)
-end function
-
-private sub ScalarComplexPowIntegerNonneg(byval ar as SmFloat, byval ai as SmFloat, byval n as SmInt, byref outR as SmFloat, byref outI as SmFloat)
-  if n <= 0 then
-    outR = 1.0
-    outI = 0.0
-    exit sub
-  end if
-  dim cr as SmFloat = 1.0
-  dim ci as SmFloat = 0.0
-  dim k as SmInt
-  for k = 1 to n
-    dim nr as SmFloat = cr * ar - ci * ai
-    dim ni as SmFloat = cr * ai + ci * ar
-    cr = nr
-    ci = ni
-  next k
-  outR = cr
-  outI = ci
-end sub
-
-private sub ScalarSnapComplexNearZeroAxis(byref zr as SmFloat, byref zi as SmFloat)
-  if IsNonFiniteValue(zr) orelse IsNonFiniteValue(zi) then exit sub
-  const relEps as SmFloat = SM_TOL_LOST2
-  dim scaleI as SmFloat = abs(zi)
-  if scaleI < 1.0 then scaleI = 1.0
-  if abs(zr) <= relEps * scaleI then zr = 0.0
-  dim scaleR as SmFloat = abs(zr)
-  if scaleR < 1.0 then scaleR = 1.0
-  if abs(zi) <= relEps * scaleR then zi = 0.0
-end sub
-
-'' Principal branch: ln(z) = ln|z| + i*arg(z); ln(0) -> (-inf, 0).
-private sub ScalarPrincipalLnCartesian(byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  if IsNaNValue(ar) orelse IsNaNValue(ai) then
-    outR = MakeNaN()
-    outI = MakeNaN()
-    exit sub
-  end if
-  dim mag as SmFloat = CalcHypot(ar, ai)
-  if mag = 0.0 then
-    outR = -1.0 / 0.0
-    outI = 0.0
-    exit sub
-  end if
-  const axisEps as SmFloat = SM_TOL_LOST0
-  dim axScale as SmFloat = abs(ar)
-  if axScale < 1.0 then axScale = 1.0
-  if abs(ai) <= axisEps * axScale andalso ar < 0.0 then
-    outR = log(-ar)
-    outI = FB_PI_VAL
-    ScalarSnapComplexNearZeroAxis(outR, outI)
-    exit sub
-  end if
-  outR = log(mag)
-  outI = CalcAtan2(ai, ar)
-  ScalarSnapComplexNearZeroAxis(outR, outI)
-end sub
-
-private sub ScalarComplexDivide(byval numR as SmFloat, byval numI as SmFloat, byval denR as SmFloat, byval denI as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  dim den as SmFloat = denR * denR + denI * denI
-  if den = 0.0 then
-    outR = MakeNaN()
-    outI = MakeNaN()
-  else
-    outR = (numR * denR + numI * denI) / den
-    outI = (numI * denR - numR * denI) / den
-  end if
-end sub
-
-'' Cartesian product; avoid spurious NaN from 0*inf when a factor is purely real or imaginary.
-private sub ScalarComplexCartesianMul(byval ar as SmFloat, byval ai as SmFloat, byval br as SmFloat, byval bi as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  if (ai = 0.0 andalso not IsNaNValue(ai)) andalso br = 0.0 then
-    outR = 0.0
-  elseif bi = 0.0 then
-    outR = ar * br
-    if ar = 0.0 andalso IsNaNValue(outR) then outR = 0.0
-  elseif (ai = 0.0 andalso not IsNaNValue(ai)) then
-    outR = ar * br
-  elseif br = 0.0 then
-    outR = -ai * bi
-  else
-    outR = ar * br - ai * bi
-  end if
-  if (ai = 0.0 andalso not IsNaNValue(ai)) then
-    outI = ar * bi
-  elseif bi = 0.0 then
-    outI = ai * br
-  else
-    outI = ar * bi + ai * br
-  end if
-end sub
-
-private function ScalarComplexExpCartesian(byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat) as Boolean
-  if IsTrigRadiansInRange(ai) = FALSE then return FALSE
-  dim ea as SmFloat = exp(ar)
-  outR = ea * CalcCos(ai)
-  outI = ea * CalcSin(ai)
-  return TRUE
-end function
-
-'' Principal root: (ar + ai*i)^(invN) via polar form (invN = 1/2 for sqrt, 1/n for odd unit root).
-private sub ScalarComplexCartesianPrincipalNthRoot(byval ar as SmFloat, byval ai as SmFloat, byval invN as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  if IsNaNValue(ar) orelse IsNaNValue(ai) then
-    outR = MakeNaN()
-    outI = MakeNaN()
-    exit sub
-  end if
-  dim mag as SmFloat = CalcHypot(ar, ai)
-  if mag = 0.0 then
-    outR = 0.0
-    outI = 0.0
-    exit sub
-  end if
-  dim angN as SmFloat = CalcAtan2(ai, ar) * invN
-  dim rmN as SmFloat
-  if abs(invN - 0.5) < SM_TOL_LOST3 then
-    rmN = sqr(mag)
-  else
-    rmN = exp(log(mag) * invN)
-  end if
-  outR = rmN * CalcCos(angN)
-  outI = rmN * CalcSin(angN)
-  ScalarSnapComplexNearZeroAxis(outR, outI)
-end sub
-
-private sub ScalarComplexPrincipalSqrt(byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  ScalarComplexCartesianPrincipalNthRoot(ar, ai, 0.5, outR, outI)
-end sub
-
-private sub ScalarLnOfTwice(byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  ScalarPrincipalLnCartesian(ar, ai, outR, outI)
-  outR = outR + log(2.0)
-end sub
-
-private function MagnitudeAtLeast(byval ar as SmFloat, byval ai as SmFloat, byval limit as SmFloat) as Boolean
-  return abs(ar) >= limit orelse abs(ai) >= limit
-end function
-
-private function ApplyUnaryComplexTrigById(byval fnId as Integer, byval ar as SmFloat, byval ai as SmFloat, byref outR as SmFloat, byref outI as SmFloat) as Boolean
-  if IsUnaryTrigFnId(fnId) then
-    if IsTrigCartesianInRange(ar, ai) = FALSE then return FALSE
-  elseif IsNaNValue(ar) orelse IsNaNValue(ai) then
-    outR = MakeNaN()
-    outI = MakeNaN()
-    return TRUE
-  end if
-
-  select case fnId
-    case FUNC_SIN
-      outR = CalcSin(ar) * cosh(ai)
-      outI = CalcCos(ar) * sinh(ai)
-    case FUNC_COS
-      outR = CalcCos(ar) * cosh(ai)
-      outI = -CalcSin(ar) * sinh(ai)
-    case FUNC_SINH
-      outR = sinh(ar) * CalcCos(ai)
-      outI = cosh(ar) * CalcSin(ai)
-    case FUNC_COSH
-      outR = cosh(ar) * CalcCos(ai)
-      outI = sinh(ar) * CalcSin(ai)
-    case FUNC_TAN, FUNC_TANH
-      dim numR as SmFloat
-      dim numI as SmFloat
-      dim denR as SmFloat
-      dim denI as SmFloat
-      if fnId = FUNC_TAN then
-        numR = CalcSin(ar) * cosh(ai)
-        numI = CalcCos(ar) * sinh(ai)
-        denR = CalcCos(ar) * cosh(ai)
-        denI = -CalcSin(ar) * sinh(ai)
-      else
-        numR = sinh(ar) * CalcCos(ai)
-        numI = cosh(ar) * CalcSin(ai)
-        denR = cosh(ar) * CalcCos(ai)
-        denI = sinh(ar) * CalcSin(ai)
-      end if
-      ScalarComplexDivide(numR, numI, denR, denI, outR, outI)
-    case FUNC_ASINH
-      dim z2r as SmFloat = ar * ar - ai * ai
-      dim z2i as SmFloat = 2.0 * ar * ai
-      dim sqrR as SmFloat
-      dim sqrI as SmFloat
-      ScalarComplexPrincipalSqrt(z2r + 1.0, z2i, sqrR, sqrI)
-      dim sumR as SmFloat = ar + sqrR
-      dim sumI as SmFloat = ai + sqrI
-      ScalarPrincipalLnCartesian(sumR, sumI, outR, outI)
-    case FUNC_ACOSH
-      if ai = 0.0 andalso IsNonFiniteValue(ar) = FALSE then
-        if ar <= -1.0 then
-          outR = acosh(-ar)
-          outI = FB_PI_VAL
-          exit select
-        end if
-        if ar >= 1.0 then
-          outR = acosh(ar)
-          outI = 0.0
-          exit select
-        end if
-      end if
-      if IsNonFiniteValue(ar) = FALSE andalso IsNonFiniteValue(ai) = FALSE andalso MagnitudeAtLeast(ar, ai, SM_ACOSH_LOG_MIN) then
-        ScalarLnOfTwice(ar, ai, outR, outI)
-        exit select
-      end if
-      dim s1r as SmFloat, s1i as SmFloat, s2r as SmFloat, s2i as SmFloat
-      ScalarComplexPrincipalSqrt(ar - 1.0, ai, s1r, s1i)
-      ScalarComplexPrincipalSqrt(ar + 1.0, ai, s2r, s2i)
-      dim wr as SmFloat = s1r * s2r - s1i * s2i
-      dim wi as SmFloat = s1r * s2i + s1i * s2r
-      ScalarPrincipalLnCartesian(ar + wr, ai + wi, outR, outI)
-    case FUNC_ATANH
-      dim numTr as SmFloat = 1.0 + ar
-      dim numTi as SmFloat = ai
-      dim denTr as SmFloat = 1.0 - ar
-      dim denTi as SmFloat = -ai
-      dim quotR as SmFloat
-      dim quotI as SmFloat
-      ScalarComplexDivide(numTr, numTi, denTr, denTi, quotR, quotI)
-      dim lnR as SmFloat
-      dim lnI as SmFloat
-      ScalarPrincipalLnCartesian(quotR, quotI, lnR, lnI)
-      outR = lnR * 0.5
-      outI = lnI * 0.5
-    case FUNC_ASIN
-      if ai = 0.0 andalso IsNonFiniteValue(ar) = FALSE andalso abs(ar) > 1.0 then
-        dim ah as SmFloat = acosh(abs(ar))
-        dim signX as SmFloat = iif(ar < 0.0, -1.0, 1.0)
-        outR = signX * (FB_PI_VAL * 0.5)
-        outI = -signX * ah
-        exit select
-      end if
-      if IsNonFiniteValue(ar) = FALSE andalso IsNonFiniteValue(ai) = FALSE andalso MagnitudeAtLeast(ar, ai, SM_LARGE_MAGNITUDE_MIN) then
-        dim negA as Boolean = (ar < 0.0)
-        dim br as SmFloat = iif(negA, -ar, ar)
-        dim bi as SmFloat = iif(negA, -ai, ai)
-        dim lr as SmFloat, li as SmFloat
-        ScalarLnOfTwice(br, bi, lr, li)
-        outR = FB_PI_VAL * 0.5 + li
-        outI = -lr
-        if negA then
-          outR = -outR
-          outI = -outI
-        end if
-        exit select
-      end if
-      dim izR as SmFloat = -ai
-      dim izI as SmFloat = ar
-      dim z2rA as SmFloat = ar * ar - ai * ai
-      dim z2iA as SmFloat = 2.0 * ar * ai
-      dim oneMz2r as SmFloat = 1.0 - z2rA
-      dim oneMz2i as SmFloat = -z2iA
-      dim sqrRa as SmFloat
-      dim sqrIa as SmFloat
-      ScalarComplexPrincipalSqrt(oneMz2r, oneMz2i, sqrRa, sqrIa)
-      dim wR as SmFloat = izR + sqrRa
-      dim wI as SmFloat = izI + sqrIa
-      dim lnRa as SmFloat
-      dim lnIa as SmFloat
-      ScalarPrincipalLnCartesian(wR, wI, lnRa, lnIa)
-      outR = lnIa
-      outI = -lnRa
-    case FUNC_ACOS
-      dim asR as SmFloat
-      dim asI as SmFloat
-      if ApplyUnaryComplexTrigById(FUNC_ASIN, ar, ai, asR, asI) = FALSE then return FALSE
-      outR = FB_PI_VAL / 2.0 - asR
-      outI = -asI
-    case FUNC_ATAN
-      dim izr as SmFloat = -ai
-      dim izi as SmFloat = ar
-      dim oneMizr as SmFloat = 1.0 - izr
-      dim oneMizi as SmFloat = -izi
-      dim onePizr as SmFloat = 1.0 + izr
-      dim onePizi as SmFloat = izi
-      dim ln1mR as SmFloat
-      dim ln1mI as SmFloat
-      dim ln1pR as SmFloat
-      dim ln1pI as SmFloat
-      ScalarPrincipalLnCartesian(oneMizr, oneMizi, ln1mR, ln1mI)
-      ScalarPrincipalLnCartesian(onePizr, onePizi, ln1pR, ln1pI)
-      dim dR as SmFloat = ln1mR - ln1pR
-      dim dI as SmFloat = ln1mI - ln1pI
-      outR = -dI * 0.5
-      outI = dR * 0.5
-    case else
-      return FALSE
-  end select
-  ScalarSnapComplexNearZeroAxis(outR, outI)
-  return TRUE
-end function
-
-'' Gamma(z) via Lanczos (complex); factorial(n) uses Gamma(n+1).
-private function ScalarComplexGamma(byval zr as SmFloat, byval zi as SmFloat, byref outR as SmFloat, byref outI as SmFloat) as Boolean
-  if IsNaNValue(zr) orelse IsNaNValue(zi) then
-    outR = MakeNaN()
-    outI = MakeNaN()
-    return TRUE
-  end if
-  if zr < 0.5 then
-    '' The Lanczos sum below loses accuracy left of Re(z) = 0.5 (fact(-10+i) was off by 2e-3):
-    '' Gamma(z) = pi / (sin(pi z) Gamma(1 - z)), with sin(pi z) = sin(pi x) cosh(pi y) + i cos(pi x) sinh(pi y).
-    dim sinPiR as SmFloat = CalcSin(FB_PI_VAL * zr) * cosh(FB_PI_VAL * zi)
-    dim sinPiI as SmFloat = CalcCos(FB_PI_VAL * zr) * sinh(FB_PI_VAL * zi)
-    dim gR as SmFloat
-    dim gI as SmFloat
-    if ScalarComplexGamma(1.0 - zr, -zi, gR, gI) = FALSE then return FALSE
-    dim denR as SmFloat
-    dim denI as SmFloat
-    ScalarComplexCartesianMul(sinPiR, sinPiI, gR, gI, denR, denI)
-    ScalarComplexDivide(FB_PI_VAL, 0.0, denR, denI, outR, outI)
-    ScalarSnapComplexNearZeroAxis(outR, outI)
-    return TRUE
-  end if
-  '' SM_FIXED_WIDTH_BEGIN: Lanczos (g = 7, n = 9) coefficients carry about 15 digits; they set the accuracy of Gamma.
-  static lanczosC(0 to 8) as SmFloat = { _
-    0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, _
-    -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7 }
-  '' SM_FIXED_WIDTH_END
-  const lanczosG as SmFloat = 7.0
-  dim zmr as SmFloat = zr - 1.0
-  dim zmi as SmFloat = zi
-  dim xRe as SmFloat = lanczosC(0)
-  dim xIm as SmFloat = 0.0
-  dim i as Integer
-  for i = 1 to 8
-    dim dr as SmFloat = zmr + SmCFloat(i)
-    dim di as SmFloat = zmi
-    dim quotR as SmFloat
-    dim quotI as SmFloat
-    ScalarComplexDivide(lanczosC(i), 0.0, dr, di, quotR, quotI)
-    xRe += quotR
-    xIm += quotI
-  next i
-  dim tRe as SmFloat = zmr + lanczosG + 0.5
-  dim tIm as SmFloat = zmi
-  dim lnRe as SmFloat
-  dim lnIm as SmFloat
-  ScalarPrincipalLnCartesian(tRe, tIm, lnRe, lnIm)
-  dim pwRe as SmFloat = zmr + 0.5
-  dim pwIm as SmFloat = zmi
-  dim lnPowRe as SmFloat
-  dim lnPowIm as SmFloat
-  ScalarComplexCartesianMul(pwRe, pwIm, lnRe, lnIm, lnPowRe, lnPowIm)
-  dim powRe as SmFloat
-  dim powIm as SmFloat
-  if ScalarComplexExpCartesian(lnPowRe, lnPowIm, powRe, powIm) = FALSE then return FALSE
-  dim expNegPrR as SmFloat
-  dim expNegPrI as SmFloat
-  if ScalarComplexExpCartesian(-tRe, -tIm, expNegPrR, expNegPrI) = FALSE then return FALSE
-  dim prodRe as SmFloat
-  dim prodIm as SmFloat
-  ScalarComplexCartesianMul(FB_SQRT_TWO_PI_VAL * powRe, FB_SQRT_TWO_PI_VAL * powIm, expNegPrR, expNegPrI, prodRe, prodIm)
-  ScalarComplexCartesianMul(prodRe, prodIm, xRe, xIm, outR, outI)
-  ScalarSnapComplexNearZeroAxis(outR, outI)
-  return TRUE
-end function
-
-'' intV/uintV before flag fields: avoids x86_64 UDT padding bugs with leading Boolean/Integer sentinels.
-private type ExactCartesianComponent
-  intV as SmInt
-  uintV as SmUInt
-  hasInt as Boolean
-  hasUInt as Boolean
-end type
-
-private sub ExactCartesianComponentClear(byref c as ExactCartesianComponent)
-  c.hasInt = FALSE
-  c.intV = 0
-  c.hasUInt = FALSE
-  c.uintV = 0
-end sub
-
-'' Signed SmInt with two's-complement uint companion (negative values included).
-private sub ExactCartesianComponentAssignFromSignedInt(byref c as ExactCartesianComponent, byval n as SmInt)
-  ExactCartesianComponentClear(c)
-  c.hasInt = TRUE
-  c.intV = n
-  c.hasUInt = TRUE
-  c.uintV = SmCUInt(n)
-end sub
-
-private sub ExactCartesianComponentAssignFromSmInt(byref c as ExactCartesianComponent, byval n as SmInt)
-  ExactCartesianComponentAssignFromSignedInt(c, n)
-end sub
-
-private sub ExactCartesianComponentAssignFromSmUInt(byref c as ExactCartesianComponent, byval u as SmUInt)
-  ExactCartesianComponentClear(c)
-  c.hasUInt = TRUE
-  c.uintV = u
-  if u <= SM_INT_MAX_U then
-    c.hasInt = TRUE
-    c.intV = SmCInt(u)
-  end if
-end sub
-
-private function TryExactCartesianComponentToSmInt(byref c as ExactCartesianComponent, byref outI as SmInt) as Boolean
-  if c.hasInt then
-    outI = c.intV
-    return TRUE
-  end if
-  if c.hasUInt andalso c.uintV <= SM_INT_MAX_U then
-    outI = SmCInt(c.uintV)
-    return TRUE
-  end if
-  if c.hasInt = FALSE andalso c.hasUInt = FALSE then
-    outI = 0
-    return TRUE
-  end if
-  return FALSE
-end function
-
-private function TryExtractExactCartesianComponent(byval isImag as Boolean, byref sv as ScalarValue, byref c as ExactCartesianComponent) as Boolean
-  ScalarRepairExactMetadata(sv)
-  if isImag = FALSE then
-    if ScalarHasRenderRational(sv) then return FALSE
-    if ScalarExactSmIntValid(sv) then
-      ExactCartesianComponentAssignFromSmInt(c, sv.exactInt)
-      if sv.exactInt < 0 andalso ScalarExactSmUIntValid(sv) then
-        c.hasUInt = TRUE
-        c.uintV = sv.exactUInt
-      end if
-      return TRUE
-    end if
-    if sv.scalarStorageKind = SSK_SMINT then
-      ExactCartesianComponentAssignFromSmInt(c, sv.exactInt)
-      if sv.exactInt < 0 andalso sv.exactUInt <> 0 then
-        c.hasUInt = TRUE
-        c.uintV = sv.exactUInt
-      end if
-      return TRUE
-    end if
-    if ScalarExactSmUIntValid(sv) then
-      ExactCartesianComponentAssignFromSmUInt(c, sv.exactUInt)
-      return TRUE
-    end if
-    if sv.scalarStorageKind = SSK_SMUINT then
-      ExactCartesianComponentAssignFromSmUInt(c, sv.exactUInt)
-      return TRUE
-    end if
-    dim tRe as SmInt
-    if TryGetExactSmIntFromFloatForPromote(sv.scalar, tRe) then
-      ExactCartesianComponentAssignFromSmInt(c, tRe)
-      return TRUE
-    end if
-    return FALSE
-  end if
-
-  if ScalarHasImagRenderRational(sv) then return FALSE
-  if ScalarImagExactSmIntValid(sv) then
-    if sv.imagExactInt = 0 andalso sv.imag <> 0.0 then return FALSE
-    ExactCartesianComponentAssignFromSmInt(c, sv.imagExactInt)
-    if sv.imagExactInt < 0 andalso ScalarImagExactSmUIntValid(sv) then
-      c.hasUInt = TRUE
-      c.uintV = sv.imagExactUInt
-    end if
-    return TRUE
-  end if
-  if ScalarImagExactSmUIntValid(sv) then
-    ExactCartesianComponentAssignFromSmUInt(c, sv.imagExactUInt)
-    return TRUE
-  end if
-  if ScalarImagExactMetadataMatchesFloat(sv) then
-    if ScalarImagExactSmIntMetadataValid(sv) then
-      ExactCartesianComponentAssignFromSmInt(c, sv.imagExactInt)
-      if sv.imagExactInt < 0 andalso ScalarImagExactSmUIntMetadataValid(sv) then
-        c.hasUInt = TRUE
-        c.uintV = sv.imagExactUInt
-      end if
-      return TRUE
-    end if
-    if ScalarImagExactSmUIntMetadataValid(sv) then
-      ExactCartesianComponentAssignFromSmUInt(c, sv.imagExactUInt)
-      return TRUE
-    end if
-  end if
-  if ScalarHasNonzeroImaginaryPart(sv) = FALSE then
-    ExactCartesianComponentClear(c)
-    return TRUE
-  end if
-  dim tIm as SmInt
-  if TryGetExactSmIntFromFloatForPromote(sv.imag, tIm) then
-    if tIm = 0 andalso sv.imag <> 0.0 then return FALSE
-    ExactCartesianComponentAssignFromSmInt(c, tIm)
-    return TRUE
-  end if
-  return FALSE
-end function
-
-private function TryExtractExactRealComponent(byref sv as ScalarValue, byref c as ExactCartesianComponent) as Boolean
-  return TryExtractExactCartesianComponent(FALSE, sv, c)
-end function
-
-private function TryExtractExactImagComponent(byref sv as ScalarValue, byref c as ExactCartesianComponent) as Boolean
-  return TryExtractExactCartesianComponent(TRUE, sv, c)
-end function
-
-private sub ValueSetScalarFromExactCartesianComponent(byref v as EvalValue, byref c as ExactCartesianComponent)
-  if c.hasInt then
-    ValueSetSmInt(v, c.intV)
-    if c.intV < 0 andalso c.hasUInt then
-      ScalarSetExactSmUIntValid(v.scalarValue, TRUE)
-      v.scalarValue.exactUInt = c.uintV
-    end if
-  elseif c.hasUInt then
-    ValueSetSmUInt(v, c.uintV)
-  else
-    ValueSetScalar(v, 0.0)
-  end if
-  ScalarClearImag(v.scalarValue)
-end sub
-
-private sub ScalarApplyExactImagFromCartesianComponent(byref sv as ScalarValue, byref c as ExactCartesianComponent)
-  ScalarSetImagExactSmIntValid(sv, FALSE)
-  ScalarSetImagExactSmUIntValid(sv, FALSE)
-  sv.imagExactInt = 0
-  sv.imagExactUInt = 0
-  sv.imag = 0.0
-  if c.hasInt = FALSE andalso c.hasUInt = FALSE then exit sub
-  if c.hasInt then
-    ScalarSetImagExactSmIntValid(sv, TRUE)
-    sv.imagExactInt = c.intV
-    sv.imag = SmCFloat(c.intV)
-    if c.hasUInt then
-      ScalarSetImagExactSmUIntValid(sv, TRUE)
-      sv.imagExactUInt = c.uintV
-    else
-      ScalarSetImagExactSmUIntValid(sv, TRUE)
-      sv.imagExactUInt = SmCUInt(c.intV)
-    end if
-  else
-    ScalarSetImagExactSmUIntValid(sv, TRUE)
-    sv.imagExactUInt = c.uintV
-    sv.imag = SmCFloat(c.uintV)
-    if c.uintV <= SM_INT_MAX_U then
-      ScalarSetImagExactSmIntValid(sv, TRUE)
-      sv.imagExactInt = SmCInt(c.uintV)
-    end if
-  end if
-  ScalarRepairExactMetadata(sv)
-end sub
-
-private sub ValueSetScalarComplexFromExactCartesian(byref v as EvalValue, byref re as ExactCartesianComponent, byref im as ExactCartesianComponent)
-  ValueSetScalarFromExactCartesianComponent(v, re)
-  v.scalarValue.imag = 0.0
-  ScalarApplyExactImagFromCartesianComponent(v.scalarValue, im)
-  ScalarRepairExactMetadata(v.scalarValue)
-  ScalarNormalizeIfPureReal(v.scalarValue)
-end sub
-
-private function TryApplyExactCartesianBinaryOp(byval isAdd as Boolean, byref a as ExactCartesianComponent, byref b as ExactCartesianComponent, byref result as ExactCartesianComponent) as Boolean
-  ExactCartesianComponentClear(result)
-  dim ai as SmInt, bi as SmInt, oi as SmInt
-  if TryExactCartesianComponentToSmInt(a, ai) andalso TryExactCartesianComponentToSmInt(b, bi) then
-    if isAdd then
-      if TryAddSmInt(ai, bi, oi) = FALSE then return FALSE
-    else
-      if TrySubSmInt(ai, bi, oi) = FALSE then return FALSE
-    end if
-    ExactCartesianComponentAssignFromSmInt(result, oi)
-    return TRUE
-  end if
-  if isAdd andalso a.hasUInt andalso b.hasUInt then
-    dim ou as SmUInt
-    if TryAddSmUIntChecked(a.uintV, b.uintV, ou) = FALSE then return FALSE
-    ExactCartesianComponentAssignFromSmUInt(result, ou)
-    return TRUE
-  end if
-  return FALSE
 end function
 
 private function TryQuotExactSmInt(byval num as SmInt, byval den as SmInt, byref quo as SmInt) as Boolean
@@ -8044,7 +7332,6 @@ private function TryPromoteExactIntFromFloatOp(byval kind as ScalarExactKind, by
   return TRUE
 end function
 
-'' Near-integer 1/floatV. useAbs: round(|1/f|) into positive outRounded; else round(1/f) keeping sign.
 '' Requires |outRounded| > 1 and |outRounded| < bound (exclusive).
 private function TryNearIntReciprocal(byval floatV as SmFloat, byval bound as SmFloat, byval useAbs as Boolean, byref outRounded as SmFloat) as Boolean
   const EPS as SmFloat = SM_TOL_LOST3
@@ -8210,297 +7497,6 @@ private function TryApplyExactIntegerMultiplicationFromProduct(byref leftS as Sc
   return FALSE
 end function
 
-private function TryApplyExactComplexCartesianBinary(byref leftS as ScalarValue, byref rightS as ScalarValue, byval op as UByte, byref outV as EvalValue) as Boolean
-  if ScalarHasRenderRational(leftS) orelse ScalarHasImagRenderRational(leftS) _
-    orelse ScalarHasRenderRational(rightS) orelse ScalarHasImagRenderRational(rightS) then
-    return FALSE
-  end if
-  dim lRe as ExactCartesianComponent
-  dim lIm as ExactCartesianComponent
-  dim rRe as ExactCartesianComponent
-  dim rIm as ExactCartesianComponent
-  dim oRe as ExactCartesianComponent
-  dim oIm as ExactCartesianComponent
-  if TryExtractExactCartesianComponent(FALSE, leftS, lRe) = FALSE then return FALSE
-  if TryExtractExactCartesianComponent(TRUE, leftS, lIm) = FALSE then return FALSE
-  if TryExtractExactCartesianComponent(FALSE, rightS, rRe) = FALSE then return FALSE
-  if TryExtractExactCartesianComponent(TRUE, rightS, rIm) = FALSE then return FALSE
-
-  if op = CHAR_PLUS then
-    if TryApplyExactCartesianBinaryOp(TRUE, lRe, rRe, oRe) = FALSE then return FALSE
-    if TryApplyExactCartesianBinaryOp(TRUE, lIm, rIm, oIm) = FALSE then return FALSE
-    ValueSetScalarComplexFromExactCartesian(outV, oRe, oIm)
-    return TRUE
-  end if
-
-  if op = CHAR_MINUS then
-    if TryApplyExactCartesianBinaryOp(FALSE, lRe, rRe, oRe) = FALSE then return FALSE
-    if TryApplyExactCartesianBinaryOp(FALSE, lIm, rIm, oIm) = FALSE then return FALSE
-    ValueSetScalarComplexFromExactCartesian(outV, oRe, oIm)
-    return TRUE
-  end if
-
-  if op = CHAR_ASTERISK then
-    dim lar as SmInt, lai as SmInt, lbr as SmInt, lbi as SmInt
-    dim p1 as SmInt, p2 as SmInt, p3 as SmInt, p4 as SmInt
-    dim oreI as SmInt, oimI as SmInt
-    if TryExactCartesianComponentToSmInt(lRe, lar) = FALSE then return FALSE
-    if TryExactCartesianComponentToSmInt(lIm, lai) = FALSE then return FALSE
-    if TryExactCartesianComponentToSmInt(rRe, lbr) = FALSE then return FALSE
-    if TryExactCartesianComponentToSmInt(rIm, lbi) = FALSE then return FALSE
-    if TryMulSmInt(lar, lbr, p1) = FALSE then return FALSE
-    if TryMulSmInt(lai, lbi, p2) = FALSE then return FALSE
-    if TryMulSmInt(lar, lbi, p3) = FALSE then return FALSE
-    if TryMulSmInt(lai, lbr, p4) = FALSE then return FALSE
-    if TrySubSmInt(p1, p2, oreI) = FALSE then return FALSE
-    if TryAddSmInt(p3, p4, oimI) = FALSE then return FALSE
-    ExactCartesianComponentAssignFromSmInt(oRe, oreI)
-    ExactCartesianComponentAssignFromSmInt(oIm, oimI)
-    ValueSetScalarComplexFromExactCartesian(outV, oRe, oIm)
-    return TRUE
-  end if
-
-  if op = CHAR_DIVIDE then
-    dim lar as SmInt, lai as SmInt, lbr as SmInt, lbi as SmInt
-    dim p1 as SmInt, p2 as SmInt, p3 as SmInt, p4 as SmInt, p5 as SmInt, p6 as SmInt
-    dim numRe as SmInt, numIm as SmInt, denom as SmInt, qRe as SmInt, qIm as SmInt
-    if TryExactCartesianComponentToSmInt(lRe, lar) = FALSE then return FALSE
-    if TryExactCartesianComponentToSmInt(lIm, lai) = FALSE then return FALSE
-    if TryExactCartesianComponentToSmInt(rRe, lbr) = FALSE then return FALSE
-    if TryExactCartesianComponentToSmInt(rIm, lbi) = FALSE then return FALSE
-    if TryMulSmInt(lar, lbr, p1) = FALSE then return FALSE
-    if TryMulSmInt(lai, lbi, p2) = FALSE then return FALSE
-    if TryAddSmInt(p1, p2, numRe) = FALSE then return FALSE
-    if TryMulSmInt(lbr, lbr, p3) = FALSE then return FALSE
-    if TryMulSmInt(lbi, lbi, p4) = FALSE then return FALSE
-    if TryAddSmInt(p3, p4, denom) = FALSE then return FALSE
-    if denom = 0 then return FALSE
-    if TryMulSmInt(lai, lbr, p5) = FALSE then return FALSE
-    if TryMulSmInt(lar, lbi, p6) = FALSE then return FALSE
-    if TrySubSmInt(p5, p6, numIm) = FALSE then return FALSE
-    if TryQuotExactSmInt(numRe, denom, qRe) = FALSE then return FALSE
-    if TryQuotExactSmInt(numIm, denom, qIm) = FALSE then return FALSE
-    ExactCartesianComponentAssignFromSmInt(oRe, qRe)
-    ExactCartesianComponentAssignFromSmInt(oIm, qIm)
-    ValueSetScalarComplexFromExactCartesian(outV, oRe, oIm)
-    return TRUE
-  end if
-
-  return FALSE
-end function
-
-private sub ValueSetScalarComplexFromEvalRealImagParts(byref outV as EvalValue, byref rePart as EvalValue, byref imPart as EvalValue)
-  dim reC as ExactCartesianComponent
-  dim imC as ExactCartesianComponent
-  if TryExtractExactRealComponent(rePart.scalarValue, reC) andalso TryExtractExactRealComponent(imPart.scalarValue, imC) then
-    ValueSetScalarComplexFromExactCartesian(outV, reC, imC)
-  else
-    ValueSetScalarComplexFromFloats(outV, rePart.scalar, imPart.scalar)
-  end if
-end sub
-
-'' Negative real sqrt (complex mode): |x| via same sqrt policy as sqrt(|x|), then pure imaginary.
-private sub ValueSetPureImaginaryFromMagnitudeScalar(byref outV as EvalValue, byref magSv as ScalarValue)
-  ValueSetSmInt(outV, 0)
-  if ScalarHasExactIntegerPayload(magSv) then
-    if ScalarExactSmIntValid(magSv) then
-      ScalarSetImagExactSmIntValid(outV.scalarValue, TRUE)
-      outV.scalarValue.imagExactInt = magSv.exactInt
-      if magSv.exactInt >= 0 then
-        ScalarSetImagExactSmUIntValid(outV.scalarValue, TRUE)
-        outV.scalarValue.imagExactUInt = SmCUInt(magSv.exactInt)
-      else
-        ScalarSetImagExactSmUIntValid(outV.scalarValue, FALSE)
-        outV.scalarValue.imagExactUInt = 0
-      end if
-      outV.scalarValue.imag = SmCFloat(magSv.exactInt)
-    elseif ScalarExactSmUIntValid(magSv) then
-      ScalarSetImagExactSmUIntValid(outV.scalarValue, TRUE)
-      outV.scalarValue.imagExactUInt = magSv.exactUInt
-      outV.scalarValue.imag = SmCFloat(magSv.exactUInt)
-      if magSv.exactUInt <= SM_INT_MAX_U then
-        ScalarSetImagExactSmIntValid(outV.scalarValue, TRUE)
-        outV.scalarValue.imagExactInt = SmCInt(magSv.exactUInt)
-      else
-        ScalarSetImagExactSmIntValid(outV.scalarValue, FALSE)
-        outV.scalarValue.imagExactInt = 0
-      end if
-    else
-      outV.scalarValue.imag = magSv.scalar
-      ScalarSetImagExactSmIntValid(outV.scalarValue, FALSE)
-      ScalarSetImagExactSmUIntValid(outV.scalarValue, FALSE)
-    end if
-  else
-    outV.scalarValue.imag = magSv.scalar
-    ScalarSetImagExactSmIntValid(outV.scalarValue, FALSE)
-    ScalarSetImagExactSmUIntValid(outV.scalarValue, FALSE)
-    outV.scalarValue.imagExactInt = 0
-    outV.scalarValue.imagExactUInt = 0
-  end if
-  ScalarRepairExactMetadata(outV.scalarValue)
-end sub
-
-private sub SetEvalPureImaginaryFromRootMagnitude(byval rootCand as SmInt, byref outV as EvalValue)
-  dim magV as EvalValue
-  ValueSetSmInt(magV, rootCand)
-  ValueSetPureImaginaryFromMagnitudeScalar(outV, magV.scalarValue)
-end sub
-
-private sub ApplySqrtNegativeRealAsPureImagComplex(byref scalarV as ScalarValue, byref outV as EvalValue)
-  dim absV as EvalValue
-  ApplyAbsScalarValue(scalarV, absV)
-  dim magV as EvalValue
-  ApplySqrtScalarValue(absV.scalarValue, magV)
-  ValueSetPureImaginaryFromMagnitudeScalar(outV, magV.scalarValue)
-end sub
-
-'' Principal complex sqrt; promote to exact int complex when square verifies against exact input.
-private function TryRefineSqrtPrincipalToExactComplex(byref inSv as ScalarValue, byval sqrtR as SmFloat, byval sqrtI as SmFloat, byref outV as EvalValue) as Boolean
-  if IsNonFiniteValue(sqrtR) orelse IsNonFiniteValue(sqrtI) then return FALSE
-  dim reC as ExactCartesianComponent
-  dim imC as ExactCartesianComponent
-  if TryExtractExactRealComponent(inSv, reC) = FALSE then return FALSE
-  if TryExtractExactImagComponent(inSv, imC) = FALSE then return FALSE
-  dim arI as SmInt
-  dim aiI as SmInt
-  if TryExactCartesianComponentToSmInt(reC, arI) = FALSE then return FALSE
-  if TryExactCartesianComponentToSmInt(imC, aiI) = FALSE then return FALSE
-  dim rootRi as SmInt
-  dim rootIi as SmInt
-  if TryRoundFloatToSmInt(sqrtR, rootRi) = FALSE orelse TryRoundFloatToSmInt(sqrtI, rootIi) = FALSE then return FALSE
-  if TryVerifyComplexCartesianSquareExact(rootRi, rootIi, arI, aiI) = FALSE then return FALSE
-  dim rePart as EvalValue
-  dim imPart as EvalValue
-  ValueSetSmInt(rePart, rootRi)
-  ValueSetSmInt(imPart, rootIi)
-  ValueSetScalarComplexFromEvalRealImagParts(outV, rePart, imPart)
-  return TRUE
-end function
-
-private sub ApplyUnarySqrtEval(byref scalarV as ScalarValue, byref outV as EvalValue)
-  if Parser_SupportComplexNumbers then
-    dim arU as SmFloat
-    dim aiU as SmFloat
-    ScalarLoadCartesian(scalarV, arU, aiU)
-    if ScalarHasNonzeroImaginaryPart(scalarV) then
-      ApplySqrtComplexPrincipalUnary(scalarV, outV)
-      exit sub
-    end if
-    if IsNonFiniteValue(arU) = FALSE andalso arU < 0.0 andalso aiU = 0.0 then
-      ApplySqrtNegativeRealAsPureImagComplex(scalarV, outV)
-      exit sub
-    end if
-  end if
-  ApplySqrtScalarValue(scalarV, outV)
-end sub
-
-private sub ApplySqrtComplexPrincipalUnary(byref inSv as ScalarValue, byref outV as EvalValue)
-  dim cr as SmFloat
-  dim ci as SmFloat
-  ScalarLoadCartesian(inSv, cr, ci)
-  if IsNaNValue(cr) orelse IsNaNValue(ci) then
-    ValueSetScalarComplexFromFloats(outV, MakeNaN(), MakeNaN())
-    exit sub
-  end if
-  dim mag as SmFloat = CalcHypot(cr, ci)
-  if mag = 0.0 then
-    ValueSetScalarComplexFromFloats(outV, 0.0, 0.0)
-    exit sub
-  end if
-  dim sqrtR as SmFloat
-  dim sqrtI as SmFloat
-  ScalarComplexPrincipalSqrt(cr, ci, sqrtR, sqrtI)
-  if TryRefineSqrtPrincipalToExactComplex(inSv, sqrtR, sqrtI, outV) then exit sub
-  ValueSetScalarComplexFromFloats(outV, sqrtR, sqrtI)
-end sub
-
-'' After principal complex **, promote to exact scalar/complex when real ** verification applies (pure real operands).
-private function TryRefinePowPrincipalToExactScalarResult(byref leftS as ScalarValue, byref rightS as ScalarValue, byval powR as SmFloat, byval powI as SmFloat, byref outV as EvalValue) as Boolean
-  const eps as SmFloat = SM_TOL_LOST3
-  dim ar as SmFloat, ai as SmFloat, br as SmFloat, bi as SmFloat
-  ScalarLoadCartesian(leftS, ar, ai)
-  ScalarLoadCartesian(rightS, br, bi)
-  if abs(ai) > eps orelse abs(bi) > eps then return FALSE
-
-  dim p as SmFloat = br
-  if IsNonFiniteValue(p) orelse IsNonFiniteValue(powR) orelse IsNonFiniteValue(powI) then return FALSE
-
-  dim valueInt as SmInt
-  dim hasSigned as Boolean = TryGetExactSignedIntNoSmUIntWrapScalarStrict(leftS, valueInt)
-  dim inpU as SmUInt
-  dim hasUInt as Boolean = TryGetExactNonNegativeSmUIntScalar(leftS, inpU)
-
-  if p > 0.0 andalso p < 1.0 then
-    dim nRoot as SmInt
-    if FractionalPowerResolveRootDegree(p, nRoot) = FALSE then return FALSE
-    if hasSigned andalso valueInt < 0 then
-      if abs(powR) > eps then return FALSE
-      dim rootCand as SmInt
-      if TryRoundFloatToSmInt(powI, rootCand) = FALSE then return FALSE
-      dim verifyBase as SmInt = valueInt
-      if nRoot = 2 andalso valueInt <> SM_INT_MIN then verifyBase = -valueInt
-      if TryPowVerifyRootExact(verifyBase, rootCand, nRoot) = FALSE then
-        if nRoot <> 2 orelse TryPowVerifyRootExact(valueInt, rootCand, nRoot) = FALSE then return FALSE
-      end if
-      SetEvalPureImaginaryFromRootMagnitude(rootCand, outV)
-      return TRUE
-    elseif hasSigned andalso valueInt >= 0 then
-      if abs(powI) > eps then return FALSE
-      dim rootCand as SmInt
-      if TryRoundFloatToSmInt(powR, rootCand) = FALSE then return FALSE
-      if TryPowVerifyRootExact(valueInt, rootCand, nRoot) = FALSE then return FALSE
-      ValueSetSmInt(outV, rootCand)
-      return TRUE
-    elseif hasUInt then
-      if abs(powI) > eps then return FALSE
-      return TryRestoreExactUnsignedNthRoot(inpU, powR, nRoot, outV)
-    end if
-    return FALSE
-  end if
-
-  if p >= 1.0 then
-    dim nExp as SmInt
-    if TryGetSmallIntegerExponent(p, nExp) = FALSE then return FALSE
-    if abs(powI) > eps then return FALSE
-    if hasSigned then
-      dim powResult as SmInt
-      if TryRoundFloatToSmInt(powR, powResult) = FALSE then return FALSE
-      if TryPowVerifyIntExponentExact(valueInt, powResult, nExp) = FALSE then return FALSE
-      ValueSetSmInt(outV, powResult)
-      return TRUE
-    elseif hasUInt then
-      return TryRestoreExactUnsignedIntPow(inpU, powR, nExp, outV)
-    end if
-  end if
-  return FALSE
-end function
-
-private function TryNegateExactCartesianComponent(byref c as ExactCartesianComponent, byref outC as ExactCartesianComponent) as Boolean
-  dim i as SmInt
-  if TryExactCartesianComponentToSmInt(c, i) then
-    if i = SM_INT_MIN then return FALSE
-    ExactCartesianComponentAssignFromSignedInt(outC, -i)
-    return TRUE
-  end if
-  if c.hasUInt then return FALSE
-  ExactCartesianComponentAssignFromSignedInt(outC, 0)
-  return TRUE
-end function
-
-private function TryNegateExactComplexScalar(byref sv as ScalarValue, byref outV as EvalValue) as Boolean
-  if ScalarHasNonzeroImaginaryPart(sv) = FALSE then return FALSE
-  dim lRe as ExactCartesianComponent
-  dim lIm as ExactCartesianComponent
-  dim oRe as ExactCartesianComponent
-  dim oIm as ExactCartesianComponent
-  if TryExtractExactRealComponent(sv, lRe) = FALSE then return FALSE
-  if TryExtractExactImagComponent(sv, lIm) = FALSE then return FALSE
-  if TryNegateExactCartesianComponent(lRe, oRe) = FALSE then return FALSE
-  if TryNegateExactCartesianComponent(lIm, oIm) = FALSE then return FALSE
-  ValueSetScalarComplexFromExactCartesian(outV, oRe, oIm)
-  return TRUE
-end function
-
 '' Unary minus on exact SmInt/SmUInt/complex scalars (avoids float multiply for large magnitudes).
 private function TryNegateEvalScalarUnary(byref v as EvalValue, byref outV as EvalValue) as Boolean
   if v.kind <> VK_SCALAR then return FALSE
@@ -8538,36 +7534,6 @@ private function TryNegateEvalScalarUnary(byref v as EvalValue, byref outV as Ev
   return FALSE
 end function
 
-private sub ScalarSplitCartesianParts(byref scalarV as ScalarValue, byval ar as SmFloat, byval ai as SmFloat, byref svRe as ScalarValue, byref svIm as ScalarValue)
-  svRe = scalarV
-  svRe.scalar = ar
-  ScalarClearImag(svRe)
-  dim imOnly as ScalarValue
-  imOnly.scalar = ai
-  ScalarClearImag(imOnly)
-  if ScalarImagExactSmIntValid(scalarV) then
-    imOnly.exactIntValid = TRUE
-    imOnly.exactInt = scalarV.imagExactInt
-    if ScalarImagExactSmUIntValid(scalarV) then
-      imOnly.exactUIntValid = TRUE
-      imOnly.exactUInt = scalarV.imagExactUInt
-    end if
-  end if
-  svIm = imOnly
-end sub
-
-private sub CalcRoundingFnCartesian(byval fnId as Integer, byref scalarV as ScalarValue, byval ar as SmFloat, byval ai as SmFloat, byref outV as EvalValue)
-  dim svRe as ScalarValue
-  dim svImOnly as ScalarValue
-  ScalarSplitCartesianParts(scalarV, ar, ai, svRe, svImOnly)
-  dim outRe as EvalValue
-  dim outIm as EvalValue
-  calcRoundingFn(fnId, svRe, outRe)
-  calcRoundingFn(fnId, svImOnly, outIm)
-  ValueSetScalarComplexFromEvalRealImagParts(outV, outRe, outIm)
-end sub
-
-'' n! as SmFloat for n > FactorialMaxArg(): table built once by the same recurrence as the old run-time loop
 '' (exact SmInt factorials, then one multiplication per step); +inf above the largest finite factorial.
 private function FactorialFloatFromInt(byval n as SmInt) as SmFloat
   static factFloatTab() as SmFloat
@@ -8610,285 +7576,16 @@ end function
 private function ApplyUnaryBuiltin(byval fnId as Integer, byref scalarV as ScalarValue, byref outV as EvalValue) as Boolean
   if ApplyUnaryComplexSupportScalars(fnId, scalarV, outV) then return TRUE
   if TryApplyUnaryComplexMathOverlay(fnId, scalarV, outV) then return TRUE
+  ' A nonzero imag part of sin/cos/tan/sinh/cosh/tanh that is outside the trig
+  ' range is a numeric error, the same as the real-only out-of-range path.
+  ' Do not evaluate the real part instead.
+  if Parser_SupportComplexNumbers andalso ScalarHasNonzeroImaginaryPart(scalarV) andalso IsUnaryTrigFnId(fnId) then
+    dim arR as SmFloat
+    dim aiR as SmFloat
+    ScalarLoadCartesian(scalarV, arR, aiR)
+    if IsTrigCartesianInRange(arR, aiR) = FALSE then return FALSE
+  end if
   return TryApplyUnaryRealByKind(fnId, scalarV, outV)
-end function
-
-private function ApplyUnaryComplexSupportScalars(byval fnId as Integer, byref scalarV as ScalarValue, byref outV as EvalValue) as Boolean
-  dim isCxComponentUnary as Boolean = (fnId = FUNC_REAL) orelse (fnId = FUNC_IMAG) orelse (fnId = FUNC_PHASE) orelse (fnId = FUNC_POLAR) orelse (fnId = FUNC_CART) orelse (fnId = FUNC_CONJ)
-  if Parser_SupportComplexNumbers = FALSE then
-    if isCxComponentUnary = FALSE then return FALSE
-  end if
-
-  dim ar as SmFloat
-  dim ai as SmFloat
-  ScalarLoadCartesian(scalarV, ar, ai)
-  if Parser_SupportComplexNumbers = FALSE andalso ScalarHasNonzeroImaginaryPart(scalarV) then return FALSE
-
-  select case fnId
-    case FUNC_REAL
-      dim cRe as ExactCartesianComponent
-      if TryExtractExactRealComponent(scalarV, cRe) then
-        ValueSetScalarFromExactCartesianComponent(outV, cRe)
-      else
-        ValueSetScalar(outV, ar)
-        ScalarClearImag(outV.scalarValue)
-      end if
-    case FUNC_IMAG
-      dim cIm as ExactCartesianComponent
-      if Parser_SupportComplexNumbers andalso TryExtractExactImagComponent(scalarV, cIm) then
-        ValueSetScalarFromExactCartesianComponent(outV, cIm)
-      else
-        ValueSetScalar(outV, ai)
-        ScalarClearImag(outV.scalarValue)
-      end if
-    case FUNC_PHASE
-      ValueSetScalar(outV, CalcAtan2(ai, ar))
-    case FUNC_POLAR
-      dim polarVals(0 to 1) as ScalarValue
-      polarVals(0).scalar = CalcHypot(ar, ai)
-      polarVals(1).scalar = CalcAtan2(ai, ar)
-      ValueSetArrayFromScalarValues(outV, polarVals())
-    case FUNC_CART
-      if Parser_SupportComplexNumbers then
-        dim cReCart as ExactCartesianComponent
-        dim cImCart as ExactCartesianComponent
-        if TryExtractExactRealComponent(scalarV, cReCart) andalso TryExtractExactImagComponent(scalarV, cImCart) then
-          ValueSetScalarComplexFromExactCartesian(outV, cReCart, cImCart)
-        else
-          ValueSetScalarComplexFromFloats(outV, ar, ai)
-        end if
-      else
-        ValueSetScalar(outV, ar)
-        ScalarClearImag(outV.scalarValue)
-      end if
-    case FUNC_CONJ
-      if Parser_SupportComplexNumbers then
-        dim cRe as ExactCartesianComponent
-        dim cIm as ExactCartesianComponent
-        dim cImConj as ExactCartesianComponent
-        if TryExtractExactRealComponent(scalarV, cRe) andalso TryExtractExactImagComponent(scalarV, cIm) then
-          if ScalarHasNonzeroImaginaryPart(scalarV) andalso TryNegateExactCartesianComponent(cIm, cImConj) = FALSE then
-            ValueSetScalarComplexFromFloats(outV, ar, -ai)
-          else
-            if ScalarHasNonzeroImaginaryPart(scalarV) then
-              ValueSetScalarComplexFromExactCartesian(outV, cRe, cImConj)
-            else
-              ValueSetScalarComplexFromExactCartesian(outV, cRe, cIm)
-            end if
-          end if
-        else
-          ValueSetScalarComplexFromFloats(outV, ar, -ai)
-        end if
-      else
-        ValueSetScalar(outV, ar)
-        ScalarClearImag(outV.scalarValue)
-      end if
-    case FUNC_INT, FUNC_TRUNC, FUNC_FLOOR, FUNC_CEIL, FUNC_ROUND
-      if Parser_SupportComplexNumbers = FALSE then return FALSE
-      CalcRoundingFnCartesian(fnId, scalarV, ar, ai, outV)
-    case FUNC_FRAC
-      if Parser_SupportComplexNumbers = FALSE then return FALSE
-      dim svFracRe as ScalarValue
-      dim svFracIm as ScalarValue
-      ScalarSplitCartesianParts(scalarV, ar, ai, svFracRe, svFracIm)
-      dim fracIntRe as EvalValue
-      dim fracIntIm as EvalValue
-      calcRoundingFn(FUNC_INT, svFracRe, fracIntRe)
-      calcRoundingFn(FUNC_INT, svFracIm, fracIntIm)
-      dim fracOutRe as EvalValue
-      dim fracOutIm as EvalValue
-      ValueSetScalar(fracOutRe, ar - fracIntRe.scalar)
-      ValueSetScalar(fracOutIm, ai - fracIntIm.scalar)
-      ValueSetScalarComplexFromEvalRealImagParts(outV, fracOutRe, fracOutIm)
-    case FUNC_ABS
-      if ScalarHasNonzeroImaginaryPart(scalarV) = FALSE then
-        return ApplyAbsScalarValue(scalarV, outV)
-      end if
-      if Parser_SupportComplexNumbers = FALSE then return FALSE
-      if IsNaNValue(ar) orelse IsNaNValue(ai) then
-        ValueSetScalar(outV, MakeNaN())
-      else
-        ValueSetScalarMaybeExact(outV, CalcHypot(ar, ai))
-      end if
-    case FUNC_SIGN
-      if Parser_SupportComplexNumbers = FALSE then return FALSE
-      ' A real operand keeps the real sign (exact int; sign(nan) is nan, sign(+-inf) is +-1).
-      if ScalarHasNonzeroImaginaryPart(scalarV) = FALSE then return FALSE
-      dim mag as SmFloat = CalcHypot(ar, ai)
-      dim isMagZero as Boolean = (mag = 0.0)
-      if isMagZero orElse IsNaNValue(mag) orElse IsNaNValue(ar) orElse IsNaNValue(ai) then
-        ValueSetScalarComplexFromFloats(outV, 0.0, 0.0)
-      else
-        ValueSetScalarComplexFromFloats(outV, ar / mag, ai / mag)
-      end if
-    case FUNC_FACT
-      if Parser_SupportComplexNumbers = FALSE andalso ScalarHasNonzeroImaginaryPart(scalarV) then return FALSE
-      if ai = 0.0 andalso ScalarHasNonzeroImaginaryPart(scalarV) = FALSE then
-        dim nFact as SmInt
-        if TryGetExactSmIntScalar(scalarV, nFact) then
-          if nFact < 0 then return FALSE
-          if TryApplyFactorialScalarInt(nFact, outV) then return TRUE
-        end if
-      end if
-      if Parser_SupportComplexNumbers = FALSE then return FALSE
-      dim gr as SmFloat
-      dim gi as SmFloat
-      if ScalarComplexGamma(ar + 1.0, ai, gr, gi) = FALSE then return FALSE
-      ValueSetScalarComplexFromFloats(outV, gr, gi)
-    case else
-      return FALSE
-  end select
-  return TRUE
-end function
-
-private sub ScalarComplexPowPrincipal(byval ar as SmFloat, byval ai as SmFloat, byval br as SmFloat, byval bi as SmFloat, byref outR as SmFloat, byref outI as SmFloat)
-  if IsNaNValue(ar) orelse IsNaNValue(ai) orelse IsNaNValue(br) orelse IsNaNValue(bi) then
-    outR = MakeNaN()
-    outI = MakeNaN()
-    exit sub
-  end if
-  dim mag as SmFloat = CalcHypot(ar, ai)
-  if mag = 0.0 then
-    if br = 0.0 andalso bi = 0.0 then
-      outR = 1.0
-      outI = 0.0
-    elseif br > 0.0 then
-      outR = 0.0
-      outI = 0.0
-    elseif br = 0.0 andalso bi <> 0.0 then
-      outR = 0.0
-      outI = 0.0
-    else
-      outR = MakeNaN()
-      outI = MakeNaN()
-    end if
-    exit sub
-  end if
-  const epsPow as SmFloat = SM_TOL_LOST1
-  if abs(bi) < epsPow then
-    dim nRootFrac as SmInt
-    if FractionalPowerResolveRootDegree(br, nRootFrac) then
-      ScalarComplexCartesianPrincipalNthRoot(ar, ai, 1.0 / SmCFloat(nRootFrac), outR, outI)
-      exit sub
-    end if
-    '' Range-check the float before converting: SmCInt(Fix(huge)) wraps to SM_INT_MIN, and abs(SM_INT_MIN) <= 256.
-    if abs(br) < 257.0 andalso abs(br - Fix(br)) < SM_TOL_LOST3 then
-      dim n as SmInt = SmCInt(Fix(br))
-      if abs(n) <= 256 then
-        if n >= 0 then
-          ScalarComplexPowIntegerNonneg ar, ai, n, outR, outI
-        else
-          dim pr as SmFloat, pi as SmFloat
-          ScalarComplexPowIntegerNonneg ar, ai, -n, pr, pi
-          dim den as SmFloat = pr * pr + pi * pi
-          if den = 0.0 then
-            outR = MakeNaN()
-            outI = MakeNaN()
-          else
-            outR = pr / den
-            outI = (-pi) / den
-          end if
-        end if
-        if IsNaNValue(outR) = FALSE andalso IsNaNValue(outI) = FALSE then
-          ScalarSnapComplexNearZeroAxis(outR, outI)
-        end if
-        exit sub
-      end if
-    end if
-  end if
-  dim loR as SmFloat = log(mag)
-  dim loI as SmFloat = CalcAtan2(ai, ar)
-  dim powRe as SmFloat = br * loR - bi * loI
-  dim powIm as SmFloat = br * loI + bi * loR
-  if IsTrigRadiansInRange(powIm) = FALSE then
-    outR = MakeNaN()
-    outI = MakeNaN()
-    exit sub
-  end if
-  dim er as SmFloat = exp(powRe) * CalcCos(powIm)
-  dim ei as SmFloat = exp(powRe) * CalcSin(powIm)
-  outR = er
-  outI = ei
-  ScalarSnapComplexNearZeroAxis(outR, outI)
-end sub
-
-private sub ApplyComplexCaretPrincipalEval(byref leftS as ScalarValue, byref rightS as ScalarValue, byref outV as EvalValue)
-  if TryApplyScalarPowSpecialPaths(leftS, rightS, outV) then exit sub
-  dim ar as SmFloat
-  dim ai as SmFloat
-  dim br as SmFloat
-  dim bi as SmFloat
-  ScalarLoadCartesian(leftS, ar, ai)
-  ScalarLoadCartesian(rightS, br, bi)
-  dim powR as SmFloat
-  dim powI as SmFloat
-  ScalarComplexPowPrincipal(ar, ai, br, bi, powR, powI)
-  if TryRefinePowPrincipalToExactScalarResult(leftS, rightS, powR, powI, outV) then exit sub
-  ValueSetScalarComplexFromFloats(outV, powR, powI)
-end sub
-
-private function ComplexNeedsPrincipalNegRealPow(byval ar as SmFloat, byval ai as SmFloat, byval br as SmFloat, byval bi as SmFloat) as Boolean
-  if ai <> 0.0 orelse bi <> 0.0 then return FALSE
-  if ar >= 0.0 then return FALSE
-  if IsNonFiniteValue(ar) orelse IsNonFiniteValue(br) then return FALSE
-  if abs(br - Fix(br)) < SM_TOL_LOST3 then return FALSE
-  return TRUE
-end function
-
-private sub ScalarComplexCartesianBinary(byval ar as SmFloat, byval ai as SmFloat, byval br as SmFloat, byval bi as SmFloat, byval op as UByte, byref outR as SmFloat, byref outI as SmFloat)
-  select case op
-  case CHAR_PLUS
-    outR = ar + br
-    outI = ai + bi
-  case CHAR_MINUS
-    outR = ar - br
-    outI = ai - bi
-  case CHAR_ASTERISK
-    ScalarComplexCartesianMul(ar, ai, br, bi, outR, outI)
-  case CHAR_DIVIDE
-    ScalarComplexDivide(ar, ai, br, bi, outR, outI)
-  end select
-end sub
-
-private function ValueApplyBinaryScalarsComplex(byref leftS as ScalarValue, byref rightS as ScalarValue, byval op as UByte, byref outV as EvalValue) as Boolean
-  if Parser_SupportComplexNumbers = FALSE then return FALSE
-  select case op
-    case CHAR_PLUS, CHAR_MINUS, CHAR_ASTERISK, CHAR_DIVIDE, CHAR_CARET
-    case else
-      return FALSE
-  end select
-
-  dim ar as SmFloat, ai as SmFloat, br as SmFloat, bi as SmFloat
-  ScalarLoadCartesian(leftS, ar, ai)
-  ScalarLoadCartesian(rightS, br, bi)
-
-  if op = CHAR_CARET then
-    ApplyComplexCaretPrincipalEval(leftS, rightS, outV)
-    return TRUE
-  end if
-
-  if op = CHAR_PLUS orelse op = CHAR_MINUS orelse op = CHAR_ASTERISK orelse op = CHAR_DIVIDE then
-    if TryApplyExactComplexCartesianBinary(leftS, rightS, op, outV) then return TRUE
-  end if
-
-  if op = CHAR_PLUS then
-    if ScalarHasNonzeroImaginaryPart(leftS) = FALSE andalso ScalarHasNonzeroImaginaryPart(rightS) = FALSE then
-      dim lr as SmInt, rr as SmInt, ssum as SmInt
-      if TryGetExactSmIntScalar(leftS, lr) andalso TryGetExactSmIntScalar(rightS, rr) then
-        if TryAddSmInt(lr, rr, ssum) then
-          ValueSetSmInt(outV, ssum)
-          return TRUE
-        end if
-      end if
-    end if
-  end if
-
-  dim floatR as SmFloat
-  dim floatI as SmFloat
-  ScalarComplexCartesianBinary(ar, ai, br, bi, op, floatR, floatI)
-  outV.scalarValue.flags and= not CUInt(SVF_RENDER_RATIONAL or SVF_IMAG_RENDER_RATIONAL or SVF_RENDER_INT_POWER)
-  ValueSetScalarComplexFromFloats(outV, floatR, floatI)
-  return TRUE
 end function
 
 private function TryApplyExactSmUIntBinaryScalarOp(byval op as UByte, byval lu as SmUInt, byval ru as SmUInt, byref outV as EvalValue) as Boolean
@@ -9064,10 +7761,6 @@ private const MAP_BINARY_OP_NUMERIC as Integer = 1
 private const MAP_BINARY_OP_SMINT as Integer = 2
 private const MAP_BINARY_OP_SCALAR_MATH as Integer = 3
 
-private const BSD_NUMERIC as Integer = 1
-private const BSD_INT as Integer = 2
-private const BSD_SCALAR_MATH as Integer = 3
-
 declare function ValueApplyBinaryTimeAware(byref leftV as EvalValue, byref rightV as EvalValue, byval op as UByte, byref outV as EvalValue) as Boolean
 
 declare function MapBinaryBroadcastScalarsImpl( _
@@ -9116,19 +7809,16 @@ private function ApplyBinaryEvalPolicy(byval kind as Integer, byref leftV as Eva
       return ApplyStatusFromBoolean(gSession.parseError = FALSE)
     end if
   end if
-  if kind = BSD_INT then
+  if kind = MAP_BINARY_OP_SMINT then
     if RejectSmIntBinaryOperands(leftV, rightV, intOp = OP_BIT_MOD) then
       return APPLY_FAIL
     end if
   end if
-  dim mode as Integer = MAP_BINARY_OP_NUMERIC
   select case kind
-    case BSD_NUMERIC: mode = MAP_BINARY_OP_NUMERIC
-    case BSD_INT: mode = MAP_BINARY_OP_SMINT
-    case BSD_SCALAR_MATH: mode = MAP_BINARY_OP_SCALAR_MATH
-    case else: return APPLY_FAIL
+    case MAP_BINARY_OP_NUMERIC, MAP_BINARY_OP_SMINT, MAP_BINARY_OP_SCALAR_MATH
+      return MapBinaryBroadcastScalarsImpl(FALSE, kind, leftV, rightV, op, intOp, fnId, outV)
   end select
-  return MapBinaryBroadcastScalarsImpl(FALSE, mode, leftV, rightV, op, intOp, fnId, outV)
+  return APPLY_FAIL
 end function
 
 private function TryMapBinaryPair(byval mode as Integer, byref leftS as ScalarValue, byref rightS as ScalarValue, byval op as UByte, byval intOp as OperatorBitNameId, byval fnId as Integer, byref outV as EvalValue) as Integer
@@ -9295,7 +7985,7 @@ private function ValueApplyBinaryTimeAware(byref leftV as EvalValue, byref right
 end function
 
 private function ValueApplyBinary(byref leftV as EvalValue, byref rightV as EvalValue, byval op as UByte, byref outV as EvalValue) as Boolean
-  return ApplyBinaryEvalPolicy(BSD_NUMERIC, leftV, rightV, op, OP_BIT_NONE, -1, outV, FALSE) = APPLY_OK
+  return ApplyBinaryEvalPolicy(MAP_BINARY_OP_NUMERIC, leftV, rightV, op, OP_BIT_NONE, -1, outV, FALSE) = APPLY_OK
 end function
 
 private function ApplyScalarBinaryMathFunctionScalars(byref leftS as ScalarValue, byref rightS as ScalarValue, byval fnId as Integer, byref outV as EvalValue) as Boolean
@@ -9330,7 +8020,6 @@ private function ApplyScalarBinaryMathFunctionScalars(byref leftS as ScalarValue
     end if
     dim outR as SmFloat = (lnr * rnr + lni * rni) / den
     dim outI as SmFloat = (lni * rnr - lnr * rni) / den
-    ScalarSnapComplexNearZeroAxis(outR, outI)
     ValueSetScalarComplexFromFloats(outV, outR, outI)
     return TRUE
   end if
@@ -9367,7 +8056,7 @@ private function ApplyScalarBinaryMathFunctionScalars(byref leftS as ScalarValue
 end function
 
 private function ApplyScalarBinaryMathFunctionValues(byref leftV as EvalValue, byref rightV as EvalValue, byval fnId as Integer, byref outV as EvalValue) as Boolean
-  return ApplyBinaryEvalPolicy(BSD_SCALAR_MATH, leftV, rightV, 0, OP_BIT_NONE, fnId, outV, FALSE) = APPLY_OK
+  return ApplyBinaryEvalPolicy(MAP_BINARY_OP_SCALAR_MATH, leftV, rightV, 0, OP_BIT_NONE, fnId, outV, FALSE) = APPLY_OK
 end function
 
 private const FLOAT_MOD_SKIP as Integer = 0
@@ -9540,7 +8229,7 @@ private function ValueApplyBinarySmIntScalars(byref leftS as ScalarValue, byref 
 end function
 
 private function ValueApplyBinarySmInt(byref leftV as EvalValue, byref rightV as EvalValue, byval op as OperatorBitNameId, byref outV as EvalValue) as Integer
-  return ApplyBinaryEvalPolicy(BSD_INT, leftV, rightV, 0, op, -1, outV, FALSE)
+  return ApplyBinaryEvalPolicy(MAP_BINARY_OP_SMINT, leftV, rightV, 0, op, -1, outV, FALSE)
 end function
 
 '' Three-way compare of two sign-magnitude integers (zero is never negative).
@@ -9864,11 +8553,6 @@ private function CompareEvalValuesEx(byref leftV as EvalValue, byref rightV as E
   return TRUE
 end function
 
-private function CompareEvalValues(byref leftV as EvalValue, byref rightV as EvalValue, byref cmp as Integer) as Boolean
-  dim unorderedNan as Boolean
-  return CompareEvalValuesEx(leftV, rightV, cmp, FALSE, FALSE, unorderedNan)
-end function
-
 private function ComparisonOpIsTrue(byval op as OperatorCmpNameId, byval cmp as Integer) as Boolean
   select case op
     case OP_CMP_EQ
@@ -9959,7 +8643,7 @@ private function ApplySmIntParserOp(byref leftV as EvalValue, byref rightV as Ev
   end if
   dim st as Integer = ValueApplyBinarySmInt(leftV, rightV, op, outV)
   if st <> APPLY_OK then
-    if gSession.parseError = FALSE andalso op = OP_BIT_MOD andalso st = MOD_ERR_RANGE then
+    if NestParseStopped() = FALSE andalso op = OP_BIT_MOD andalso st = MOD_ERR_RANGE then
       SetParseErrorById(PARSE_ERR_NUMERIC_ERROR_IN_EXPRESSION)
     else
       SetParseErrorById(PARSE_ERR_INCOMPATIBLE_OPERANDS)
@@ -9974,7 +8658,7 @@ private function ApplyBinaryParserOp(byref leftV as EvalValue, byref rightV as E
     ValueSetSmInt(outV, 0)
     return TRUE
   end if
-  if ApplyBinaryEvalPolicy(BSD_NUMERIC, leftV, rightV, op, OP_BIT_NONE, -1, outV, TRUE) <> APPLY_OK then
+  if ApplyBinaryEvalPolicy(MAP_BINARY_OP_NUMERIC, leftV, rightV, op, OP_BIT_NONE, -1, outV, TRUE) <> APPLY_OK then
     SetParseErrorById(PARSE_ERR_INCOMPATIBLE_OPERANDS)
     return FALSE
   end if
@@ -10002,7 +8686,6 @@ end sub
 
 declare function ArgWalkNextPosition(args() as EvalValue, byref argIdx as Integer, byref elemIdx as Integer, byref srcArgIdx as Integer, byref srcElemIdx as Integer, byref isScalar as Boolean) as Boolean
 declare function ArgScalarWalkNext(args() as EvalValue, byref argIdx as Integer, byref elemIdx as Integer, byref outV as SmFloat) as Boolean
-declare function ArgScalarValueWalkNext(args() as EvalValue, byref argIdx as Integer, byref elemIdx as Integer, byref outV as ScalarValue) as Boolean
 
 private function TryBuiltinMapBinaryTwoArgCore(args() as EvalValue, byref fnName as String, byval fnId as Integer, byval rejectComplex as Boolean, byref outV as EvalValue) as Boolean
   if EvalValueInvolvesTime(args(0)) orelse EvalValueInvolvesTime(args(1)) then
@@ -10077,6 +8760,10 @@ private function ValidateBuiltinCallArgs(byval fnId as Integer, byref fnName as 
     return ValidateIntegerRepresentableArgs(args(), fnName, TRUE)
   end if
   if HasBuiltinFlag(fnId, BUILTIN_FLAG_INTEGER_ONLY) then
+    ' fact(inf) with complex support is Gamma, which returns nan. A finite non-integer still fails here.
+    if fnId = FUNC_FACT then
+      if Parser_SupportComplexNumbers andalso ArgsContainNonFinite(args()) then return TRUE
+    end if
     return ValidateIntegerRepresentableArgs(args(), fnName, FALSE)
   end if
   if HasBuiltinFlag(fnId, BUILTIN_FLAG_NON_CALCULATING) then
@@ -10138,11 +8825,6 @@ private sub TryOverrideBareImagUnitIdent(byref v as EvalValue, byval firstB as U
   if firstB <> CHAR_LC_I andalso firstB <> CHAR_I then exit sub
   ValueSetImagUnit(v)
 end sub
-
-private function IsImplicitMulStart() as Boolean
-  if gSession.pStream[0] = CHAR_LPAREN then return TRUE
-  return FALSE
-end function
 
 private function TryParsePrefixedSmUIntLiteral(byval prefixChar as UByte, byval radix as SmUInt, byref outV as SmUInt) as Boolean
   dim p as ZString ptr = gSession.pStream
@@ -10375,47 +9057,6 @@ private function TryMinMaxPreserveWinner(args() as EvalValue, byval wantMin as B
   return TRUE
 end function
 
-private function TryFoldExactComplexCartesian(args() as EvalValue, byval op as UByte, byref outV as EvalValue) as Boolean
-  dim argIdx as Integer = lbound(args)
-  dim elemIdx as Integer = -1
-  dim sv as ScalarValue
-  dim gotAny as Boolean = FALSE
-  dim accV as EvalValue
-  while ArgScalarValueWalkNext(args(), argIdx, elemIdx, sv)
-    dim itemV as EvalValue
-    EvalScalarFromScalarValue(sv, itemV)
-    if gotAny = FALSE then
-      accV = itemV
-      gotAny = TRUE
-    else
-      if TryApplyExactComplexCartesianBinary(accV.scalarValue, itemV.scalarValue, op, outV) = FALSE then return FALSE
-      accV = outV
-    end if
-  wend
-  if gotAny = FALSE then return FALSE
-  outV = accV
-  return TRUE
-end function
-
-private function TryAvgExactComplexFromSum(byref sumV as EvalValue, byval itemCount as SmInt, byref outV as EvalValue) as Boolean
-  if itemCount <= 0 then return FALSE
-  dim lRe as ExactCartesianComponent
-  dim lIm as ExactCartesianComponent
-  dim oRe as ExactCartesianComponent
-  dim oIm as ExactCartesianComponent
-  if TryExtractExactRealComponent(sumV.scalarValue, lRe) = FALSE then return FALSE
-  if TryExtractExactImagComponent(sumV.scalarValue, lIm) = FALSE then return FALSE
-  dim reI as SmInt, imI as SmInt, qRe as SmInt, qIm as SmInt
-  if TryExactCartesianComponentToSmInt(lRe, reI) = FALSE then return FALSE
-  if TryExactCartesianComponentToSmInt(lIm, imI) = FALSE then return FALSE
-  if TryQuotExactSmInt(reI, itemCount, qRe) = FALSE then return FALSE
-  if TryQuotExactSmInt(imI, itemCount, qIm) = FALSE then return FALSE
-  ExactCartesianComponentAssignFromSmInt(oRe, qRe)
-  ExactCartesianComponentAssignFromSmInt(oIm, qIm)
-  ValueSetScalarComplexFromExactCartesian(outV, oRe, oIm)
-  return TRUE
-end function
-
 '' sum / min / max over exact integers. useUInt selects the SmUInt walk; otherwise the signed walk.
 '' Overflow returns FALSE so the caller can fall through to the float fold. Product is not this walk.
 private function TryAggFoldExactSumMinMax(args() as EvalValue, byval fnId as Integer, byval useUInt as Boolean, byref outV as EvalValue) as Boolean
@@ -10624,7 +9265,7 @@ private function TryParseCallArguments(args() as EvalValue, byref argsCount as I
   end if
   do
     dim a as EvalValue = NestEval()
-    if gSession.parseError then return FALSE
+    if NestParseStopped() then return FALSE
     AppendEvalArg(args(), argsCount, argsCap, a)
     SkipSpaces()
     dim hasComma as Boolean
@@ -10889,14 +9530,15 @@ private function ParseSyntaxCheckedBody(byref body as String, byref errText as S
   dim runErr as Boolean = FALSE
   if gSession.nestDriveKind <> NEST_DRIVE_IDLE then
     '' Already inside a trampoline frame (e.g. inline-lambda finalize). Must not
-    '' NestClearStack via NestRun; parse the isolated body with yield off.
+    '' NestClearStack via NestRun; keep yield off so body syntax cannot trampoline-yield mid finalize.
     dim savedAllow as Boolean = gSession.nestAllowYield
     gSession.nestAllowYield = FALSE
     gSession.pStream = StrPtr(body)
+    if gSession.pStream = 0 then gSession.pStream = NestStableEmptyZString()
     gSession.exprStart = gSession.pStream
     dummy = NestParseFrameBody()
     SkipSpaces()
-    if gSession.parseError = FALSE andalso gSession.pStream[0] <> CHAR_NUL then
+    if NestParseStopped() = FALSE andalso gSession.pStream[0] <> CHAR_NUL then
       SetParseErrorById(PARSE_ERR_UNEXPECTED_INPUT)
     end if
     gSession.nestAllowYield = savedAllow
@@ -11117,7 +9759,7 @@ private function TryFinalizeUnaryInlineLambda(fnParams() as string, byref body a
     return FALSE
   end if
   if gSession.inlineLambdaSyntaxCheck then
-    if InlineLambdaBodyIsEffectivelyEmpty(body) then
+    if BodyIsEffectivelyEmpty(body) then
       SetFunctionBodyIsEmptyError()
       return FALSE
     end if
@@ -11240,7 +9882,7 @@ private function TryParseUnaryFunctionRef(byref outV as EvalValue, byref expects
   dim p as ZString ptr = gSession.pStream
   if p[0] = CHAR_LPAREN then
     dim parsed as EvalValue = NestEval()
-    if gSession.parseError then return FALSE
+    if NestParseStopped() then return FALSE
     if parsed.kind = VK_ARRAY then
       SetParseError(expectsOne)
       return FALSE
@@ -11285,7 +9927,7 @@ private function TryParseUnaryFunctionCallArguments(args() as EvalValue, byref a
     return FALSE
   end if
   dim a as EvalValue = NestEval()
-  if gSession.parseError then return FALSE
+  if NestParseStopped() then return FALSE
   AppendEvalArg(args(), argsCount, argsCap, a)
   SkipSpaces()
   dim hasComma as Boolean
@@ -11634,7 +10276,7 @@ private function TryBuiltinRatio(byref fnName as String, args() as EvalValue, by
   for i = 0 to c - 1
     dim tmp as EvalValue
     if TryBuiltinRatioScalar(vals(i), tmp) = FALSE then return FALSE
-    if gSession.parseError then return FALSE
+    if NestParseStopped() then return FALSE
     arr(i) = tmp.scalarValue
   next i
   ValueSetArrayFromScalarValues(outV, arr())
@@ -11791,14 +10433,11 @@ end function
 
 private function NestHoPushLambda(byval fr as NestHoContFrame ptr, byref elem as ScalarValue) as Boolean
   with fr->hoFnArg
-    if InlineLambdaBodyIsEffectivelyEmpty(.lambdaBody) then
+    if BodyIsEffectivelyEmpty(.lambdaBody) then
       SetFunctionBodyIsEmptyError()
       return FALSE
     end if
-    dim pCount as Integer = 0
-    if ubound(.lambdaParams) >= lbound(.lambdaParams) then
-      pCount = ubound(.lambdaParams) - lbound(.lambdaParams) + 1
-    end if
+    dim pCount as Integer = CountedStringArrayLen(.lambdaParams())
     dim la(0 to 0) as EvalValue
     la(0).kind = VK_SCALAR
     la(0).scalarValue = elem
@@ -11814,22 +10453,13 @@ private function NestHoPushUdf(byval fr as NestHoContFrame ptr, byref elem as Sc
     SetParseError(FB_STR_UNKNOWN_FUNCTION_COLON & fnName)
     return FALSE
   end if
-  dim pCount as Integer = 0
-  if ubound(userFunctions(idx).params) >= lbound(userFunctions(idx).params) then
-    pCount = ubound(userFunctions(idx).params) - lbound(userFunctions(idx).params) + 1
-  end if
+  dim pCount as Integer = CountedStringArrayLen(userFunctions(idx).params())
   if pCount <> 1 then
     SetExactArgCountError(fnName, pCount, 1)
     return FALSE
   end if
   dim lowNm as String = lcase(fnName)
-  dim si as Integer
-  for si = 0 to gSession.udfCallStackSp - 1
-    if gSession.udfCallStack(si) = lowNm then
-      SetRecursiveUserFunctionCallError(fnName)
-      return FALSE
-    end if
-  next si
+  if UdfRecursionNameBlocked(fnName, lowNm) then return FALSE
   dim la(0 to 0) as EvalValue
   la(0).kind = VK_SCALAR
   la(0).scalarValue = elem
@@ -11849,7 +10479,7 @@ private function NestHoStartElement(byval fr as NestHoContFrame ptr) as Boolean
   end if
   dim outV as EvalValue
   InvokeUnaryFunctionOnElement(fnName, elem, outV, fr->hoExpectsUnary)
-  if gSession.parseError then return FALSE
+  if NestParseStopped() then return FALSE
   if NestHoValidateStored(fr, outV) = FALSE then return FALSE
   fr->hoIndex += 1
   return TRUE
@@ -11919,41 +10549,30 @@ private function NestHoTryBegin(byval op as Integer, byref fnArg as EvalValue, b
   return TRUE
 end function
 
-private function TryBuiltinFilter(byref fnName as String, args() as EvalValue, byref outV as EvalValue) as Boolean
-  if ValidateBuiltinCallArity(FUNC_FILTER, fnName, args()) = FALSE then return TRUE
+private function TryBuiltinHoUnary(byval fnId as Integer, byval hoOp as Integer, byref fnName as String, byref expectsOne as String, byref expectsUnary as String, args() as EvalValue, byref outV as EvalValue) as Boolean
+  if ValidateBuiltinCallArity(fnId, fnName, args()) = FALSE then return TRUE
   dim vals() as ScalarValue
-  dim predIsLambda as Boolean
+  dim isLambda as Boolean
   dim c as Integer
-  dim prep as Integer = PrepareUnaryCallableScalars(fnName, args(0), args(1), FB_STR_FILTER_EXPECTS_ONE_FUNCTION, FB_STR_FILTER_EXPECTS_UNARY_FUNCTION, vals(), predIsLambda, c)
+  dim prep as Integer = PrepareUnaryCallableScalars(fnName, args(0), args(1), expectsOne, expectsUnary, vals(), isLambda, c)
   if prep = 2 then
     ValueInitArrayLike(outV, 0, -1)
     return TRUE
   end if
   if prep <> 0 then return TRUE
-  '' HO-only: filter/sortby run under NestRun (NestCanYield). Syntax-check never reaches here
-  '' (ParseCallInIifSyntaxCheck). FALSE is defensive-unreachable.
-  if NestHoTryBegin(NEST_HO_FILTER, args(1), predIsLambda, vals(), c, FB_STR_FILTER_EXPECTS_UNARY_FUNCTION, outV) = FALSE then
+  '' HO-only: filter/sortby run under NestRun (NestCanYield). Syntax-check never reaches here.
+  if NestHoTryBegin(hoOp, args(1), isLambda, vals(), c, expectsUnary, outV) = FALSE then
     ValueInitArrayLike(outV, 0, -1)
   end if
   return TRUE
 end function
 
+private function TryBuiltinFilter(byref fnName as String, args() as EvalValue, byref outV as EvalValue) as Boolean
+  return TryBuiltinHoUnary(FUNC_FILTER, NEST_HO_FILTER, fnName, FB_STR_FILTER_EXPECTS_ONE_FUNCTION, FB_STR_FILTER_EXPECTS_UNARY_FUNCTION, args(), outV)
+end function
+
 private function TryBuiltinSortby(byref fnName as String, args() as EvalValue, byref outV as EvalValue) as Boolean
-  if ValidateBuiltinCallArity(FUNC_SORTBY, fnName, args()) = FALSE then return TRUE
-  dim vals() as ScalarValue
-  dim keyIsLambda as Boolean
-  dim c as Integer
-  dim prep as Integer = PrepareUnaryCallableScalars(fnName, args(0), args(1), FB_STR_SORTBY_EXPECTS_ONE_FUNCTION, FB_STR_SORTBY_EXPECTS_UNARY_FUNCTION, vals(), keyIsLambda, c)
-  if prep = 2 then
-    ValueInitArrayLike(outV, 0, -1)
-    return TRUE
-  end if
-  if prep <> 0 then return TRUE
-  '' HO-only (same Strategy as filter); see TryBuiltinFilter.
-  if NestHoTryBegin(NEST_HO_SORTBY, args(1), keyIsLambda, vals(), c, FB_STR_SORTBY_EXPECTS_UNARY_FUNCTION, outV) = FALSE then
-    ValueInitArrayLike(outV, 0, -1)
-  end if
-  return TRUE
+  return TryBuiltinHoUnary(FUNC_SORTBY, NEST_HO_SORTBY, fnName, FB_STR_SORTBY_EXPECTS_ONE_FUNCTION, FB_STR_SORTBY_EXPECTS_UNARY_FUNCTION, args(), outV)
 end function
 
 private sub SortScalarValueArray(a() as ScalarValue)
@@ -12308,9 +10927,6 @@ private function MedianFromFloatFlatInPlace(a() as SmFloat, byval c as Integer) 
   return FloatMidpoint(lower, upper)
 end function
 
-
-
-
 private function CountAggregateScalarValueItems(args() as EvalValue) as Integer
   dim argIdx as Integer = lbound(args)
   dim elemIdx as Integer = -1
@@ -12452,10 +11068,7 @@ private function TryAggregateFoldByMode(byval mode as AggregateFoldMode, byval f
   if TryFinishEmptyAggregate(args(), fnName, outV) then return TRUE
   select case mode
   case AFM_COMPLEX
-  if ubound(args) = -1 then
-    SetAtLeastOneArgError(fnName)
-    return TRUE
-  end if
+  '' Empty args already handled by TryFinishEmptyAggregate above.
   if ubound(args) = 0 andalso args(0).kind = VK_SCALAR then
     outV = args(0)
     return TRUE
@@ -12921,27 +11534,27 @@ end function
 private function TryHandleBuiltinScalarBinary(byval fnId as Integer, byref fnName as String, args() as EvalValue, byref outV as EvalValue) as Boolean
   select case fnId
     case FUNC_LOG
-      if TryBuiltinMapBinaryTwoArgCore(args(), fnName, FUNC_LOG, FALSE, outV) = FALSE andalso gSession.parseError = FALSE then
+      if TryBuiltinMapBinaryTwoArgCore(args(), fnName, FUNC_LOG, FALSE, outV) = FALSE andalso NestParseStopped() = FALSE then
         SetBinaryBuiltinBroadcastFailure(fnName, args(0), args(1), 2)
       end if
       return TRUE
     case FUNC_ATAN2
-      if TryBuiltinMapBinaryTwoArgCore(args(), fnName, FUNC_ATAN2, TRUE, outV) = FALSE andalso gSession.parseError = FALSE then
+      if TryBuiltinMapBinaryTwoArgCore(args(), fnName, FUNC_ATAN2, TRUE, outV) = FALSE andalso NestParseStopped() = FALSE then
         SetBinaryBuiltinBroadcastFailure(fnName, args(0), args(1), 2)
       end if
       return TRUE
     case FUNC_HYPOT
-      if TryBuiltinMapBinaryTwoArgCore(args(), fnName, FUNC_HYPOT, FALSE, outV) = FALSE andalso gSession.parseError = FALSE then
+      if TryBuiltinMapBinaryTwoArgCore(args(), fnName, FUNC_HYPOT, FALSE, outV) = FALSE andalso NestParseStopped() = FALSE then
         SetBinaryBuiltinBroadcastFailure(fnName, args(0), args(1), 2)
       end if
       return TRUE
     case FUNC_MOD
-      if ValueApplyBinarySmInt(args(0), args(1), OP_BIT_MOD, outV) <> APPLY_OK andalso gSession.parseError = FALSE then
+      if ValueApplyBinarySmInt(args(0), args(1), OP_BIT_MOD, outV) <> APPLY_OK andalso NestParseStopped() = FALSE then
         SetBinaryBuiltinBroadcastFailure(fnName, args(0), args(1), 2)
       end if
       return TRUE
     case FUNC_POW
-      if ValueApplyBinary(args(0), args(1), CHAR_CARET, outV) = FALSE andalso gSession.parseError = FALSE then
+      if ValueApplyBinary(args(0), args(1), CHAR_CARET, outV) = FALSE andalso NestParseStopped() = FALSE then
         SetBinaryBuiltinBroadcastFailure(fnName, args(0), args(1), 2)
       end if
       return TRUE
@@ -13116,20 +11729,21 @@ private function ParseIifArgSpans(spanStart() as ZString ptr, byref spanCount as
     '' Bracket-scan positions arms without OS-recursing through nested iif.
     dim fragLen as Integer = 0
     NestAdvanceExprSpan(fragLen)
-    if gSession.parseError then return FALSE
+    if NestParseStopped() then return FALSE
     if validateFrags then
       dim armEnd as ZString ptr = gSession.pStream
       dim savedStream as ZString ptr = gSession.pStream
       dim savedExprStart as ZString ptr = gSession.exprStart
       dim savedAllow as Boolean = gSession.nestAllowYield
       dim savedByte as UByte = armEnd[0]
+      '' Yield off: nested-iif arm validate must not trampoline-yield mid span extract.
       gSession.nestAllowYield = FALSE
       armEnd[0] = CHAR_NUL
       gSession.pStream = armStart
       gSession.exprStart = gSession.pStream
       dim ignored as EvalValue = NestParseFrameBody()
       gSession.nestAllowYield = savedAllow
-      if gSession.parseError then
+      if NestParseStopped() then
         armEnd[0] = savedByte
         gSession.pStream = savedStream
         gSession.exprStart = savedExprStart
@@ -13181,7 +11795,7 @@ private function ParseCallInIifSyntaxCheck(byref fnName as String) as EvalValue
     if TryParseCallArguments(args(), argsCount, argsCap) = FALSE then return outV
   end if
   if TryConsumeClosingParenOrSetError() = FALSE then return outV
-  if gSession.parseError then return outV
+  if NestParseStopped() then return outV
 
   dim fnId as Integer = TryFindBuiltinFunctionId(fnLower)
   dim skipArity as Boolean = FALSE
@@ -13205,10 +11819,7 @@ private function ParseCallInIifSyntaxCheck(byref fnName as String) as EvalValue
     else
       dim udfIdx as Integer = FindFunctionIndex(fnName)
       if udfIdx >= 0 then
-        dim pCount as Integer = 0
-        if ubound(userFunctions(udfIdx).params) >= lbound(userFunctions(udfIdx).params) then
-          pCount = ubound(userFunctions(udfIdx).params) - lbound(userFunctions(udfIdx).params) + 1
-        end if
+        dim pCount as Integer = CountedStringArrayLen(userFunctions(udfIdx).params())
         if pCount <> argsCount then
           SetExactArgCountError(fnName, pCount, argsCount)
           return outV
@@ -13230,7 +11841,7 @@ private function ParseIifCall() as EvalValue
     dim nestedCount as Integer = 0
     if ParseIifArgSpans(nested(), nestedCount, TRUE) = FALSE then return outV
     if TryConsumeClosingParenOrSetError() = FALSE then return outV
-    if gSession.parseError then return outV
+    if NestParseStopped() then return outV
     if gSession.iifDeferCallArity = 0 andalso nestedCount <> 3 then
       SetExactArgCountError(GetFunctionName(FUNC_IIF), 3, nestedCount)
     end if
@@ -13256,7 +11867,7 @@ private function ParseIifCall() as EvalValue
   gSession.pStream = spanStart(0)
   dim cond as EvalValue = NestEval()
   gSession.pStream = endPtr
-  if gSession.parseError then return cond
+  if NestParseStopped() then return cond
 
   dim takeTrue as Boolean = EvalValueIsTruthy(cond)
   dim otherIdx as Integer = 2
@@ -13271,10 +11882,11 @@ private function ParseIifCall() as EvalValue
   NestEval()
   gSession.syntaxCheckDepth -= 1
   gSession.pStream = endPtr
-  if gSession.parseError then return outV
+  if NestParseStopped() then return outV
 
   gSession.pStream = spanStart(selectedIdx)
   dim branch as EvalValue = NestEval()
+  if NestParseStopped() then return branch
   gSession.pStream = endPtr
   return branch
 end function
@@ -13320,7 +11932,7 @@ private function ParseIsInstanceCall() as EvalValue
   end if
 
   dim valueV as EvalValue = NestEval()
-  if gSession.parseError then return outV
+  if NestParseStopped() then return outV
   SkipSpaces()
   dim hasComma as Boolean
   if TryConsumeCommaArgSeparator(hasComma) = FALSE then return outV
@@ -13351,7 +11963,7 @@ private function ParseIsInstanceCall() as EvalValue
     if TryConsumeCommaArgSeparator(hasComma) = FALSE then return outV
     if hasComma = FALSE then exit do
     NestEval()
-    if gSession.parseError then return outV
+    if NestParseStopped() then return outV
     argc += 1
   loop
   if TryConsumeClosingParenOrSetError() = FALSE then return outV
@@ -13406,7 +12018,7 @@ private function ParseFunctionCall(byref fnName as String) as EvalValue
   end if
 
   if TryConsumeClosingParenOrSetError() = FALSE then return outV
-  if gSession.parseError then return outV
+  if NestParseStopped() then return outV
 
   if argsCount = 0 then
     erase args
@@ -13494,14 +12106,7 @@ private function ParseScalarNumericValue(byref n as EvalValue) as Boolean
         intPartStarted = TRUE
       end if
       if intPartStarted then
-        if not decIntOverflow then
-          if (decIntAcc > SMUINT_MAX_DIV10) orelse (decIntAcc = SMUINT_MAX_DIV10 andalso digit > SMUINT_MAX_MOD10) then
-            decIntOverflow = TRUE
-            decIntAcc = 0
-          else
-            decIntAcc = quickMult10(decIntAcc) + SmCUInt(digit)
-          end if
-        end if
+        AccumulateSmUIntDecimalDigit(decIntAcc, digit, decIntOverflow, SMUINT_MAX_DIV10, SMUINT_MAX_MOD10)
         numIntDigits += 1
       end if
       gSession.pStream += 1
@@ -13514,14 +12119,7 @@ private function ParseScalarNumericValue(byref n as EvalValue) as Boolean
       while gSession.pStream[0] >= CHAR_DIGIT_0 andalso gSession.pStream[0] <= CHAR_DIGIT_9
         dim digit as Integer = (gSession.pStream[0] - CHAR_DIGIT_0)
         hasDigit = TRUE
-        if not decIntOverflow then
-          if (decFracAcc > SMUINT_MAX_DIV10) orelse (decFracAcc = SMUINT_MAX_DIV10 andalso digit > SMUINT_MAX_MOD10) then
-            decIntOverflow = TRUE
-            decFracAcc = 0
-          else
-            decFracAcc = quickMult10(decFracAcc) + SmCUInt(digit)
-          end if
-        end if
+        AccumulateSmUIntDecimalDigit(decFracAcc, digit, decIntOverflow, SMUINT_MAX_DIV10, SMUINT_MAX_MOD10)
         numFracDigits += 1
         gSession.pStream += 1
       wend
@@ -13684,7 +12282,7 @@ end function
 
 private function FinishFactor(byref n as EvalValue, byval skipTightImagSuffix as Boolean, byval allowIndex as Boolean) as EvalValue
   dim indexed as EvalValue
-  if gSession.parseError = FALSE andalso allowIndex then
+  if NestParseStopped() = FALSE andalso allowIndex then
     while TRUE
       dim saved as ZString ptr = gSession.pStream
       SkipSpaces()
@@ -13696,7 +12294,7 @@ private function FinishFactor(byref n as EvalValue, byval skipTightImagSuffix as
       n = indexed
     wend
   end if
-  if gSession.parseError = FALSE andalso skipTightImagSuffix = FALSE then TryApplyTightImagSuffixToEvalValue(n)
+  if NestParseStopped() = FALSE andalso skipTightImagSuffix = FALSE then TryApplyTightImagSuffixToEvalValue(n)
   return n
 end function
 
@@ -13716,7 +12314,7 @@ private function ParseFactor() as EvalValue
         skipTightImagSuffix = TRUE
       case NLK_COMPACT_TIME
         if TryParseCompactSuffixTimeLiteral(n) = FALSE then
-          if gSession.parseError then return n
+          if NestParseStopped() then return n
           if not ParseScalarNumericValue(n) then return n
         else
           skipTightImagSuffix = TRUE
@@ -13733,12 +12331,21 @@ private function ParseFactor() as EvalValue
     dim nam as String = ConsumeIdentTokenFromStream()
     SkipSpaces()
     if gSession.pStream[0] = CHAR_LPAREN then
+      dim waitSpBefore as Integer = gSession.nestPendingCallOffsetSp
+      dim pushedWait as Boolean = FALSE
       if gSession.nestDriveKind <> NEST_DRIVE_IDLE andalso gSession.exprStart <> 0 then
-        gSession.nestPendingCallOffset = CInt(identStart - gSession.exprStart)
-        gSession.nestPendingCallOffsetValid = TRUE
+        if NestPushCallWaitOffset(CInt(identStart - gSession.exprStart)) then
+          pushedWait = TRUE
+        else
+          return n
+        end if
       end if
       n = ParseFunctionCall(nam)
-      if gSession.parseError then return n
+      '' UDF/HO Take() the push; builtins leave it — drop unused so nested f(g()) stays correct.
+      if pushedWait andalso gSession.nestYield = FALSE andalso gSession.nestPendingCallOffsetSp > waitSpBefore then
+        NestDropCallWaitOffset()
+      end if
+      if NestParseStopped() then return n
     else
       dim canIndex as Boolean = TRUE
       if TryGetConstant(nam, n) = FALSE then
@@ -13761,7 +12368,7 @@ private function ParseFactor() as EvalValue
       return FinishFactor(n, FALSE, TRUE)
     end if
     dim firstVal as EvalValue = NestEval()
-    if gSession.parseError then return n
+    if NestParseStopped() then return n
     SkipSpaces()
     if gSession.pStream[0] = CHAR_COMMA then
       dim elems() as EvalValue
@@ -13774,7 +12381,7 @@ private function ParseFactor() as EvalValue
         if TryConsumeCommaArgSeparator(hasComma) = FALSE then return n
         if hasComma = FALSE then exit do
         dim nextVal as EvalValue = NestEval()
-        if gSession.parseError then return n
+        if NestParseStopped() then return n
         if elemCount >= elemCap then
           elemCap *= 2
           redim preserve elems(0 to elemCap - 1)
@@ -13869,56 +12476,6 @@ private function PercentBeforePower() as Boolean
   return ok
 end function
 
-private function ParsePower() as EvalValue
-  dim n as EvalValue = ParseFactor()
-  if gSession.parseError then return n
-  SkipSpaces()
-  ' `%` immediately before `**` is the base: `2%**3` is `(2%)**3`.
-  if PercentBeforePower() then
-    if TryConsumePostfixPercent(n) = FALSE then return n
-    if gSession.parseError then return n
-    gSession.wasPercentage = FALSE
-    SkipSpaces()
-  end if
-
-  if gSession.pStream[0] = CHAR_ASTERISK andalso gSession.pStream[1] = CHAR_ASTERISK then
-    gSession.pStream += 2
-    dim rhs as EvalValue
-    rhs = ParseUnary()
-    if gSession.parseError then return n
-    ApplyBinaryParserOpInPlace(n, rhs, CHAR_CARET)
-    gSession.wasPercentage = FALSE
-  end if
-  return n
-end function
-
-private function TryConsumeMultiplicativeOp(byref op as UByte, byref useInt as Boolean, byref intOp as OperatorBitNameId) as Boolean
-  op = 0
-  useInt = FALSE
-  intOp = OP_BIT_NONE
-  if gSession.pStream[0] = CHAR_ASTERISK andalso gSession.pStream[1] <> CHAR_ASTERISK then
-    op = CHAR_ASTERISK
-    gSession.pStream += 1
-    return TRUE
-  end if
-  if gSession.pStream[0] = CHAR_DIVIDE then
-    op = CHAR_DIVIDE
-    gSession.pStream += 1
-    return TRUE
-  end if
-  if gSession.pStream[0] = CHAR_PERCENT then
-    useInt = TRUE
-    intOp = OP_BIT_MOD
-    gSession.pStream += 1
-    return TRUE
-  end if
-  if IsImplicitMulStart() then
-    op = CHAR_ASTERISK
-    return TRUE
-  end if
-  return FALSE
-end function
-
 private sub ApplyMultiplicativeOpInPlace(byref leftV as EvalValue, byref rightV as EvalValue, byval useInt as Boolean, byval intOp as OperatorBitNameId, byval op as UByte)
   if useInt then
     ApplySmIntParserOpInPlace(leftV, rightV, intOp)
@@ -13927,25 +12484,14 @@ private sub ApplyMultiplicativeOpInPlace(byref leftV as EvalValue, byref rightV 
   end if
 end sub
 
-private const PLAB_KIND_SMINT as Integer = 1
-private const PLAB_KIND_ADDITIVE as Integer = 2
-private const PLAB_KIND_COMPARISON as Integer = 3
-private const PLAB_KIND_MULTIPLICATIVE as Integer = 4
-
-private function ParseUnary() as EvalValue
-  SkipSpaces()
-  if gSession.pStream[0] = CHAR_PLUS then
-    gSession.pStream += 1
-    return ParseUnary()
-  elseif gSession.pStream[0] = CHAR_MINUS then
-    gSession.pStream += 1
-    dim v as EvalValue
-    v = ParseUnary()
-    if gSession.parseError then return v
+private function ApplyOneUnaryPrefixOp(byval op as UByte, byref v as EvalValue) as EvalValue
+  if NestParseStopped() then return v
+  select case op
+  case CHAR_PLUS
+    return v
+  case CHAR_MINUS
     dim outV as EvalValue
-    if TryNegateEvalScalarUnary(v, outV) then
-      return outV
-    end if
+    if TryNegateEvalScalarUnary(v, outV) then return outV
     if Parser_SupportComplexNumbers andalso v.kind = VK_SCALAR then
       ' Unary '-' on a complex-capable scalar must negate both components directly.
       ' This avoids NaN/Inf component loss in the generic *(-1) fallback.
@@ -13960,11 +12506,7 @@ private function ParseUnary() as EvalValue
     ValueSetSmInt(minusOne, -1)
     if ApplyBinaryParserOp(v, minusOne, CHAR_ASTERISK, outV) = FALSE then return outV
     return outV
-  elseif gSession.pStream[0] = CHAR_TILDE then
-    gSession.pStream += 1
-    dim v as EvalValue
-    v = ParseUnary()
-    if gSession.parseError then return v
+  case CHAR_TILDE
     if gSession.syntaxCheckDepth > 0 then
       '' Complex ~ is a run-time check, same as bitwise and indexing.
       ValueSetSmInt(v, 0)
@@ -13974,52 +12516,22 @@ private function ParseUnary() as EvalValue
       SetParseErrorById(PARSE_ERR_INCOMPATIBLE_OPERANDS)
       return v
     end if
-    dim outV as EvalValue
-    dim minusOne as EvalValue
-    ValueSetSmInt(minusOne, -1)
-    if ApplySmIntParserOp(v, minusOne, OP_BIT_XOR, outV) = FALSE then return outV
-    return outV
-  elseif gSession.pStream[0] = CHAR_EXCLAMATION andalso gSession.pStream[1] <> CHAR_EQUALS then
-    gSession.pStream += 1
-    dim v as EvalValue
-    v = ParseUnary()
-    if gSession.parseError then return v
+    dim outT as EvalValue
+    dim minusOneT as EvalValue
+    ValueSetSmInt(minusOneT, -1)
+    if ApplySmIntParserOp(v, minusOneT, OP_BIT_XOR, outT) = FALSE then return outT
+    return outT
+  case CHAR_EXCLAMATION
     ValueSetBoolResult(not EvalValueIsTruthy(v), v)
     return v
-  elseif MatchKeywordOperator(OpName(OP_NOT)) then
-    dim v as EvalValue = ParseLogicalNot()
-    if gSession.parseError then return v
-    ValueSetBoolResult(not EvalValueIsTruthy(v), v)
-    return v
-  end if
-
-  return ParsePower()
-end function
-
-private function ParsePostfixPercent() as EvalValue
-  dim n as EvalValue = ParseUnary()
-  if gSession.parseError then return n
-  TryConsumePostfixPercent(n)
-  return n
-end function
-
-private function ParseMultiplicative() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_MULTIPLICATIVE, 0)
+  end select
+  return v
 end function
 
 private function IsAdditiveTermBoundary() as Boolean
   return (gSession.pStream[0] = CHAR_NUL) orelse (gSession.pStream[0] = CHAR_RPAREN) orelse (gSession.pStream[0] = CHAR_PLUS) orelse (gSession.pStream[0] = CHAR_MINUS) orelse (gSession.pStream[0] = CHAR_COMMA) orelse (gSession.pStream[0] = CHAR_SEMICOLON) _
          orelse (gSession.pStream[0] = CHAR_LESS_THAN) orelse (gSession.pStream[0] = CHAR_GREATER_THAN) orelse (gSession.pStream[0] = CHAR_AMPERSAND) orelse (gSession.pStream[0] = CHAR_CARET) orelse (gSession.pStream[0] = CHAR_PIPE) _
          orelse (gSession.pStream[0] = CHAR_RBRACKET) orelse (gSession.pStream[0] = CHAR_RBRACE)
-end function
-
-private function TryConsumeAdditiveOperator(byref op as UByte) as Boolean
-  if (gSession.pStream[0] = CHAR_PLUS) orelse (gSession.pStream[0] = CHAR_MINUS) then
-    op = gSession.pStream[0]
-    gSession.pStream += 1
-    return TRUE
-  end if
-  return FALSE
 end function
 
 private sub ApplyPercentageRhsByContext(byref lhs as EvalValue, byref rhs as EvalValue)
@@ -14033,247 +12545,290 @@ private sub ApplyPercentageRhsByContext(byref lhs as EvalValue, byref rhs as Eva
   end if
 end sub
 
-private function ParseAdditive() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_ADDITIVE, 0)
+private const PREC_OR as Integer = 2
+private const PREC_AND as Integer = 4
+private const PREC_NOT as Integer = 6
+private const PREC_CMP as Integer = 8
+private const PREC_BITOR as Integer = 10
+private const PREC_BITXOR as Integer = 12
+private const PREC_BITAND as Integer = 14
+private const PREC_SHIFT as Integer = 16
+private const PREC_ADD as Integer = 18
+private const PREC_MUL as Integer = 20
+private const MODE_EXPR as Integer = 0
+private const MODE_UNARY as Integer = 1
+private const MODE_POSTFIX as Integer = 2
+
+private const INFIX_OR as Integer = 1
+private const INFIX_AND as Integer = 2
+private const INFIX_CMP as Integer = 3
+private const INFIX_BITOR as Integer = 4
+private const INFIX_BITXOR as Integer = 5
+private const INFIX_BITAND as Integer = 6
+private const INFIX_SHL as Integer = 7
+private const INFIX_SHR as Integer = 8
+private const INFIX_ADD as Integer = 9
+private const INFIX_SUB as Integer = 10
+private const INFIX_MUL as Integer = 11
+private const INFIX_DIV as Integer = 12
+private const INFIX_MOD as Integer = 13
+private const INFIX_IMPLICIT_MUL as Integer = 14
+
+private sub PeekInfix(byref prec as Integer, byref kind as Integer, byref detail as Integer, byref advance as Integer, byref isKeyword as Boolean)
+  prec = 0
+  kind = 0
+  detail = 0
+  advance = 0
+  isKeyword = FALSE
+  dim p as UByte ptr = cast(UByte ptr, gSession.pStream)
+  if p = 0 then exit sub
+  if p[0] = CHAR_PIPE andalso p[1] = CHAR_PIPE then
+    prec = PREC_OR: kind = INFIX_OR: advance = 2: exit sub
+  end if
+  if PeekMatchKeywordOperatorNoConsume(OpName(OP_OR)) then
+    prec = PREC_OR: kind = INFIX_OR: isKeyword = TRUE: exit sub
+  end if
+  if p[0] = CHAR_AMPERSAND andalso p[1] = CHAR_AMPERSAND then
+    prec = PREC_AND: kind = INFIX_AND: advance = 2: exit sub
+  end if
+  if PeekMatchKeywordOperatorNoConsume(OpName(OP_AND)) then
+    prec = PREC_AND: kind = INFIX_AND: isKeyword = TRUE: exit sub
+  end if
+  if p[0] = CHAR_LESS_THAN andalso p[1] = CHAR_LESS_THAN then
+    prec = PREC_SHIFT: kind = INFIX_SHL: advance = 2: exit sub
+  end if
+  if p[0] = CHAR_GREATER_THAN andalso p[1] = CHAR_GREATER_THAN then
+    prec = PREC_SHIFT: kind = INFIX_SHR: advance = 2: exit sub
+  end if
+  if p[0] = CHAR_LESS_THAN andalso p[1] = CHAR_EQUALS then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_LE: advance = 2: exit sub
+  end if
+  if p[0] = CHAR_GREATER_THAN andalso p[1] = CHAR_EQUALS then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_GE: advance = 2: exit sub
+  end if
+  if p[0] = CHAR_EQUALS andalso p[1] = CHAR_EQUALS then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_EQ: advance = 2: exit sub
+  end if
+  if (p[0] = CHAR_EXCLAMATION andalso p[1] = CHAR_EQUALS) orelse (p[0] = CHAR_LESS_THAN andalso p[1] = CHAR_GREATER_THAN) then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_NE: advance = 2: exit sub
+  end if
+  if p[0] = CHAR_EQUALS then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_EQ: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_LESS_THAN then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_LT: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_GREATER_THAN then
+    prec = PREC_CMP: kind = INFIX_CMP: detail = OP_CMP_GT: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_PIPE then
+    prec = PREC_BITOR: kind = INFIX_BITOR: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_CARET then
+    prec = PREC_BITXOR: kind = INFIX_BITXOR: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_AMPERSAND then
+    prec = PREC_BITAND: kind = INFIX_BITAND: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_PLUS then
+    prec = PREC_ADD: kind = INFIX_ADD: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_MINUS then
+    prec = PREC_ADD: kind = INFIX_SUB: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_ASTERISK andalso p[1] <> CHAR_ASTERISK then
+    prec = PREC_MUL: kind = INFIX_MUL: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_DIVIDE then
+    prec = PREC_MUL: kind = INFIX_DIV: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_PERCENT then
+    prec = PREC_MUL: kind = INFIX_MOD: advance = 1: exit sub
+  end if
+  if p[0] = CHAR_LPAREN then
+    prec = PREC_MUL: kind = INFIX_IMPLICIT_MUL: advance = 0: exit sub
+  end if
+end sub
+
+private function DepthFailValue() as EvalValue
+  SetMaxEvaluationDepthReachedError("")
+  dim errV as EvalValue
+  ValueSetSmInt(errV, 0)
+  return errV
 end function
 
-private const PARSE_SMINT_LEVEL_ADDITIVE as Integer = 1
-private const PARSE_SMINT_LEVEL_SHIFT as Integer = 2
-private const PARSE_SMINT_LEVEL_BITAND as Integer = 3
-private const PARSE_SMINT_LEVEL_BITXOR as Integer = 4
-
-private function ParseSmIntOperandLevel(byval levelId as Integer) as EvalValue
-  select case levelId
-    case PARSE_SMINT_LEVEL_ADDITIVE: return ParseAdditive()
-    case PARSE_SMINT_LEVEL_SHIFT: return ParseShift()
-    case PARSE_SMINT_LEVEL_BITAND: return ParseBitwiseAnd()
-    case PARSE_SMINT_LEVEL_BITXOR: return ParseBitwiseXor()
-  end select
-  dim outV as EvalValue
-  ValueSetSmInt(outV, 0)
-  SetParseErrorById(PARSE_ERR_UNEXPECTED_TOKEN)
-  return outV
+private function WrapLogicalNot(byref v as EvalValue) as EvalValue
+  if NestParseStopped() then return v
+  ValueSetBoolResult(not EvalValueIsTruthy(v), v)
+  return v
 end function
 
-private function TryConsumeSmIntBinaryOp(byval levelId as Integer, byref outOp as OperatorBitNameId) as Boolean
-  select case levelId
-    case PARSE_SMINT_LEVEL_ADDITIVE
-      if (gSession.pStream[0] = CHAR_LESS_THAN andalso gSession.pStream[1] = CHAR_LESS_THAN) orelse (gSession.pStream[0] = CHAR_GREATER_THAN andalso gSession.pStream[1] = CHAR_GREATER_THAN) then
-        if gSession.pStream[0] = CHAR_LESS_THAN then outOp = OP_BIT_SHL else outOp = OP_BIT_SHR
+private function ParsePrecedence(byval minPrec as Integer, byval operandMode as Integer) as EvalValue
+  dim result as EvalValue
+  ValueSetSmInt(result, 0)
+  dim maxDepth as Integer = BoundEvalDepthMaxEffective()
+
+  if operandMode = MODE_POSTFIX then
+    result = ParsePrecedence(0, MODE_UNARY)
+    if NestParseStopped() then return result
+    TryConsumePostfixPercent(result)
+    return result
+  end if
+
+  if operandMode = MODE_UNARY then
+    dim ops() as UByte
+    dim nOps as Integer = 0
+    dim opCap as Integer = 16
+    redim ops(0 to opCap - 1)
+    do
+      SkipSpaces()
+      dim ch as UByte = gSession.pStream[0]
+      if ch = CHAR_PLUS orelse ch = CHAR_MINUS orelse ch = CHAR_TILDE orelse _
+         (ch = CHAR_EXCLAMATION andalso gSession.pStream[1] <> CHAR_EQUALS) then
+        if nOps >= maxDepth then return DepthFailValue()
+        if nOps >= opCap then
+          opCap *= 2
+          redim preserve ops(0 to opCap - 1)
+        end if
+        ops(nOps) = ch
+        nOps += 1
+        gSession.pStream += 1
+      else
+        exit do
+      end if
+    loop
+
+    if MatchKeywordOperator(OpName(OP_NOT)) then
+      if nOps >= maxDepth then return DepthFailValue()
+      dim extraNot as Integer = 0
+      do
+        SkipSpaces()
+        if MatchKeywordOperator(OpName(OP_NOT)) = FALSE then exit do
+        extraNot += 1
+        if extraNot > maxDepth then return DepthFailValue()
+      loop
+      result = ParsePrecedence(PREC_CMP, MODE_EXPR)
+      if NestParseStopped() then return result
+      dim ni as Integer
+      for ni = 1 to extraNot
+        result = WrapLogicalNot(result)
+        if NestParseStopped() then return result
+      next ni
+      result = WrapLogicalNot(result)
+    else
+      result = ParseFactor()
+      if NestParseStopped() then return result
+      SkipSpaces()
+      if PercentBeforePower() then
+        if TryConsumePostfixPercent(result) = FALSE then return result
+        if NestParseStopped() then return result
+        gSession.wasPercentage = FALSE
+        SkipSpaces()
+      end if
+      if gSession.pStream[0] = CHAR_ASTERISK andalso gSession.pStream[1] = CHAR_ASTERISK then
+        if gSession.nativeExprDepth >= maxDepth then return DepthFailValue()
         gSession.pStream += 2
-        return TRUE
+        gSession.nativeExprDepth += 1
+        dim rhsPow as EvalValue = ParsePrecedence(0, MODE_UNARY)
+        gSession.nativeExprDepth -= 1
+        if NestParseStopped() then return result
+        ApplyBinaryParserOpInPlace(result, rhsPow, CHAR_CARET)
+        gSession.wasPercentage = FALSE
       end if
-    case PARSE_SMINT_LEVEL_SHIFT
-      if gSession.pStream[0] = CHAR_AMPERSAND andalso gSession.pStream[1] <> CHAR_AMPERSAND then
-        outOp = OP_BIT_AND
-        gSession.pStream += 1
-        return TRUE
-      end if
-    case PARSE_SMINT_LEVEL_BITAND
-      if gSession.pStream[0] = CHAR_CARET then
-        outOp = OP_BIT_XOR
-        gSession.pStream += 1
-        return TRUE
-      end if
-    case PARSE_SMINT_LEVEL_BITXOR
-      if gSession.pStream[0] = CHAR_PIPE andalso gSession.pStream[1] <> CHAR_PIPE then
-        outOp = OP_BIT_OR
-        gSession.pStream += 1
-        return TRUE
-      end if
-  end select
-  return FALSE
-end function
-
-private function ParseShift() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_SMINT, PARSE_SMINT_LEVEL_ADDITIVE)
-end function
-
-private function ParseBitwiseAnd() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_SMINT, PARSE_SMINT_LEVEL_SHIFT)
-end function
-
-private function ParseBitwiseXor() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_SMINT, PARSE_SMINT_LEVEL_BITAND)
-end function
-
-private function ParseBitwiseOr() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_SMINT, PARSE_SMINT_LEVEL_BITXOR)
-end function
-
-private function TryConsumeComparisonOperator(byref outOp as OperatorCmpNameId) as Boolean
-  if gSession.pStream[0] = CHAR_EQUALS then
-    if gSession.pStream[1] = CHAR_EQUALS then
-      outOp = OP_CMP_EQ
-      gSession.pStream += 2
-    else
-      outOp = OP_CMP_EQ
-      gSession.pStream += 1
     end if
-    return TRUE
+    if NestParseStopped() then return result
+    dim pi as Integer
+    for pi = nOps - 1 to 0 step -1
+      result = ApplyOneUnaryPrefixOp(ops(pi), result)
+      if NestParseStopped() then return result
+    next pi
+    return result
   end if
-  if gSession.pStream[0] = CHAR_LESS_THAN then
-    if gSession.pStream[1] = CHAR_GREATER_THAN then
-      outOp = OP_CMP_NE
-      gSession.pStream += 2
-    elseif gSession.pStream[1] = CHAR_EQUALS then
-      outOp = OP_CMP_LE
-      gSession.pStream += 2
-    elseif gSession.pStream[1] = CHAR_LESS_THAN then
-      return FALSE
-    else
-      outOp = OP_CMP_LT
-      gSession.pStream += 1
-    end if
-    return TRUE
+
+  dim notCount as Integer = 0
+  if minPrec <= PREC_NOT then
+    do
+      SkipSpaces()
+      if MatchKeywordOperator(OpName(OP_NOT)) = FALSE then exit do
+      notCount += 1
+      if notCount > maxDepth then return DepthFailValue()
+    loop
   end if
-  if gSession.pStream[0] = CHAR_GREATER_THAN then
-    if gSession.pStream[1] = CHAR_EQUALS then
-      outOp = OP_CMP_GE
-      gSession.pStream += 2
-    elseif gSession.pStream[1] = CHAR_GREATER_THAN then
-      return FALSE
-    else
-      outOp = OP_CMP_GT
-      gSession.pStream += 1
-    end if
-    return TRUE
-  end if
-  if gSession.pStream[0] = CHAR_EXCLAMATION andalso gSession.pStream[1] = CHAR_EQUALS then
-    outOp = OP_CMP_NE
-    gSession.pStream += 2
-    return TRUE
-  end if
-  return FALSE
-end function
-
-private function ParseLeftAssocBinary(byval kind as Integer, byval intLevelId as Integer) as EvalValue
-  dim n as EvalValue
-  dim termWasPercentage as Boolean = FALSE
-
-  select case kind
-    case PLAB_KIND_SMINT
-      n = ParseSmIntOperandLevel(intLevelId)
-    case PLAB_KIND_ADDITIVE
-      n = ParseMultiplicative()
-    case PLAB_KIND_COMPARISON
-      n = ParseBitwiseOr()
-    case PLAB_KIND_MULTIPLICATIVE
-      n = ParsePostfixPercent()
-      termWasPercentage = gSession.wasPercentage
-    case else
-      ValueSetSmInt(n, 0)
-      SetParseErrorById(PARSE_ERR_UNEXPECTED_TOKEN)
-      return n
-  end select
-
-  SkipSpaces()
-  while TRUE
-    if gSession.parseError then exit while
-
-    select case kind
-      case PLAB_KIND_SMINT
-        dim intOp as OperatorBitNameId = OP_BIT_NONE
-        if TryConsumeSmIntBinaryOp(intLevelId, intOp) = FALSE then exit while
-        dim n2Int as EvalValue = ParseSmIntOperandLevel(intLevelId)
-        ApplySmIntParserOpInPlace(n, n2Int, intOp)
-      case PLAB_KIND_ADDITIVE
-        dim addOp as UByte = 0
-        if TryConsumeAdditiveOperator(addOp) = FALSE then exit while
-        dim n2Add as EvalValue = ParseMultiplicative()
-        ApplyPercentageRhsByContext(n, n2Add)
-        ApplyBinaryParserOpInPlace(n, n2Add, addOp)
-      case PLAB_KIND_COMPARISON
-        dim cmpOp as OperatorCmpNameId = OP_CMP_NONE
-        if TryConsumeComparisonOperator(cmpOp) = FALSE then exit while
-        dim n2Cmp as EvalValue = ParseBitwiseOr()
-        ApplyComparisonParserOpInPlace(n, n2Cmp, cmpOp)
-      case PLAB_KIND_MULTIPLICATIVE
-        dim mulOp as UByte = 0
-        dim useInt as Boolean = FALSE
-        dim mulIntOp as OperatorBitNameId = OP_BIT_NONE
-        if TryConsumeMultiplicativeOp(mulOp, useInt, mulIntOp) = FALSE then exit while
-        dim n2Mul as EvalValue = ParsePostfixPercent()
-        ApplyMultiplicativeOpInPlace(n, n2Mul, useInt, mulIntOp, mulOp)
-        termWasPercentage = FALSE
-      case else
-        exit while
-    end select
-    SkipSpaces()
-  wend
-
-  if kind = PLAB_KIND_MULTIPLICATIVE then
-    gSession.wasPercentage = termWasPercentage
-  end if
-  return n
-end function
-
-private function ParseComparison() as EvalValue
-  return ParseLeftAssocBinary(PLAB_KIND_COMPARISON, 0)
-end function
-
-private function ParseLogicalNot() as EvalValue
-  SkipSpaces()
-  if MatchKeywordOperator(OpName(OP_NOT)) then
-    SkipSpaces()
-    dim rhs as EvalValue = ParseLogicalNot()
-    ValueSetBoolResult(not EvalValueIsTruthy(rhs), rhs)
-    return rhs
-  end if
-  return ParseComparison()
-end function
-
-private function TryConsumeLogicalBinaryOperator(byval keywordId as OperatorNameId, byval symbol as UByte) as Boolean
-  if gSession.pStream[0] = symbol andalso gSession.pStream[1] = symbol then
-    gSession.pStream += 2
-    return TRUE
-  end if
-  if MatchKeywordOperator(OpName(keywordId)) then
-    return TRUE
-  end if
-  return FALSE
-end function
-
-private function ParseLeftAssocLogical(byval keywordId as OperatorNameId, byval symbol as UByte, byval useOr as Boolean) as EvalValue
-  dim n as EvalValue
-  if useOr then
-    n = ParseLogicalAnd()
+  if notCount > 0 then
+    result = ParsePrecedence(PREC_CMP, MODE_EXPR)
+    if NestParseStopped() then return result
+    dim nti as Integer
+    for nti = 1 to notCount
+      result = WrapLogicalNot(result)
+      if NestParseStopped() then return result
+    next nti
   else
-    n = ParseLogicalNot()
+    result = ParsePrecedence(0, MODE_POSTFIX)
+    if NestParseStopped() then return result
   end if
-  SkipSpaces()
-  while TRUE
-    if gSession.parseError then exit while
-    if TryConsumeLogicalBinaryOperator(keywordId, symbol) = FALSE then exit while
 
-    dim n2 as EvalValue
-    if useOr then
-      n2 = ParseLogicalAnd()
-    else
-      n2 = ParseLogicalNot()
-    end if
-    if useOr then
-      ValueSetBoolResult(EvalValueIsTruthy(n) orelse EvalValueIsTruthy(n2), n)
-    else
-      ValueSetBoolResult(EvalValueIsTruthy(n) andalso EvalValueIsTruthy(n2), n)
-    end if
+  do
+    if NestParseStopped() then return result
     SkipSpaces()
-  wend
-  return n
+    dim prec as Integer = 0
+    dim kind as Integer = 0
+    dim detail as Integer = 0
+    dim advance as Integer = 0
+    dim isKeyword as Boolean = FALSE
+    PeekInfix(prec, kind, detail, advance, isKeyword)
+    if prec < minPrec orelse prec > PREC_MUL then exit do
+    if isKeyword then
+      if kind = INFIX_OR then
+        if MatchKeywordOperator(OpName(OP_OR)) = FALSE then exit do
+      else
+        if MatchKeywordOperator(OpName(OP_AND)) = FALSE then exit do
+      end if
+    elseif advance > 0 then
+      gSession.pStream += advance
+    end if
+    dim rhs as EvalValue = ParsePrecedence(prec + 1, MODE_EXPR)
+    if NestParseStopped() then return result
+    select case kind
+    case INFIX_ADD
+      ApplyPercentageRhsByContext(result, rhs)
+      ApplyBinaryParserOpInPlace(result, rhs, CHAR_PLUS)
+    case INFIX_SUB
+      ApplyPercentageRhsByContext(result, rhs)
+      ApplyBinaryParserOpInPlace(result, rhs, CHAR_MINUS)
+    case INFIX_MUL, INFIX_IMPLICIT_MUL
+      ApplyBinaryParserOpInPlace(result, rhs, CHAR_ASTERISK)
+      gSession.wasPercentage = FALSE
+    case INFIX_DIV
+      ApplyBinaryParserOpInPlace(result, rhs, CHAR_DIVIDE)
+      gSession.wasPercentage = FALSE
+    case INFIX_MOD
+      ApplyMultiplicativeOpInPlace(result, rhs, TRUE, OP_BIT_MOD, 0)
+      gSession.wasPercentage = FALSE
+    case INFIX_SHL
+      ApplySmIntParserOpInPlace(result, rhs, OP_BIT_SHL)
+    case INFIX_SHR
+      ApplySmIntParserOpInPlace(result, rhs, OP_BIT_SHR)
+    case INFIX_BITAND
+      ApplySmIntParserOpInPlace(result, rhs, OP_BIT_AND)
+    case INFIX_BITXOR
+      ApplySmIntParserOpInPlace(result, rhs, OP_BIT_XOR)
+    case INFIX_BITOR
+      ApplySmIntParserOpInPlace(result, rhs, OP_BIT_OR)
+    case INFIX_CMP
+      ApplyComparisonParserOpInPlace(result, rhs, detail)
+    case INFIX_AND
+      ValueSetBoolResult(EvalValueIsTruthy(result) andalso EvalValueIsTruthy(rhs), result)
+    case INFIX_OR
+      ValueSetBoolResult(EvalValueIsTruthy(result) orelse EvalValueIsTruthy(rhs), result)
+    end select
+    if NestParseStopped() then return result
+  loop
+  return result
 end function
 
-private function ParseLogicalAnd() as EvalValue
-  return ParseLeftAssocLogical(OP_AND, CHAR_AMPERSAND, FALSE)
-end function
-
-private function ParseLogicalOr() as EvalValue
-  return ParseLeftAssocLogical(OP_OR, CHAR_PIPE, TRUE)
-end function
-
-'' RD tower for one trampoline frame (and NestEval leaf when no heap push).
 private function NestParseFrameBody() as EvalValue
   gSession.wasPercentage = FALSE
-  return ParseLogicalOr()
+  return ParsePrecedence(PREC_OR, MODE_EXPR)
 end function
 
 private function TryValidateUserFunctionBodyExpression(byref body as String, fnParams() as String, byref errText as String) as Boolean
@@ -14286,14 +12841,16 @@ private sub ResetTopLevelEvaluationState(byref exprInput as String)
   gSession.unknownVarsText = ""
   gSession.unknownFuncsText = ""
   gSession.udfCallStackSp = 0
-  gSession.boundEvalDepth = smBoundEvalDepthSeed
-  smBoundEvalDepthSeed = 0
+  gSession.nativeExprDepth = 0
+  '' Clear leftover frames before applying the seed so dispose cannot undercut it.
   NestClearStack()
   gSession.nestDriveKind = NEST_DRIVE_IDLE
   gSession.nestYield = FALSE
   gSession.nestAllowYield = FALSE
-  gSession.nestPendingCallOffsetValid = FALSE
+  NestClearCallWaitOffsets()
   gSession.nestEvalSlotCount = 0
+  gSession.boundEvalDepth = smBoundEvalDepthSeed
+  smBoundEvalDepthSeed = 0
   gSession.syntaxCheckDeferNestedLambdas = FALSE
   SyntaxCheckClearDeferredLambdas()
   gSession.unaryLambdaEvalBodyErrorCol = 0
@@ -14307,6 +12864,25 @@ private sub ResetTopLevelEvaluationState(byref exprInput as String)
   gSession.exprStart = 0
   gSession.lastRawResultValid = FALSE
   RawResultClear(gSession.lastRawResult)
+end sub
+
+private sub RawCartesianAssignExactInt(byval n as SmInt, byref outC as RawCartesianScalar)
+  outC.kind = RSK_SMINT
+  outC.intValue = n
+end sub
+
+private sub RawCartesianAssignExactUInt(byval u as SmUInt, byref outC as RawCartesianScalar)
+  outC.kind = RSK_SMUINT
+  outC.uintValue = u
+end sub
+
+'' Imaginary uint may still fit SmInt; real path keeps full SmUInt when that is the provenance kind.
+private sub RawCartesianAssignExactUIntPreferInt(byval u as SmUInt, byref outC as RawCartesianScalar)
+  if u <= SM_INT_MAX_U then
+    RawCartesianAssignExactInt(SmCInt(u), outC)
+  else
+    RawCartesianAssignExactUInt(u, outC)
+  end if
 end sub
 
 private sub RawCartesianFromScalarValue(byref sv as ScalarValue, byval imagPart as Boolean, byref outC as RawCartesianScalar)
@@ -14334,23 +12910,19 @@ private sub RawCartesianFromScalarValue(byref sv as ScalarValue, byval imagPart 
       end if
     end if
     if ScalarExactSmIntValid(sv) then
-      outC.kind = RSK_SMINT
-      outC.intValue = sv.exactInt
+      RawCartesianAssignExactInt(sv.exactInt, outC)
       exit sub
     end if
     if ScalarExactSmUIntValid(sv) then
-      outC.kind = RSK_SMUINT
-      outC.uintValue = sv.exactUInt
+      RawCartesianAssignExactUInt(sv.exactUInt, outC)
       exit sub
     end if
     if sv.scalarStorageKind = SSK_SMINT then
-      outC.kind = RSK_SMINT
-      outC.intValue = sv.exactInt
+      RawCartesianAssignExactInt(sv.exactInt, outC)
       exit sub
     end if
     if sv.scalarStorageKind = SSK_SMUINT then
-      outC.kind = RSK_SMUINT
-      outC.uintValue = sv.exactUInt
+      RawCartesianAssignExactUInt(sv.exactUInt, outC)
       exit sub
     end if
     outC.kind = RSK_SMFLOATING
@@ -14364,30 +12936,18 @@ private sub RawCartesianFromScalarValue(byref sv as ScalarValue, byval imagPart 
     end if
   end if
   if ScalarImagExactSmIntValid(sv) then
-    outC.kind = RSK_SMINT
-    outC.intValue = sv.imagExactInt
+    RawCartesianAssignExactInt(sv.imagExactInt, outC)
     exit sub
   end if
   if ScalarImagExactSmUIntValid(sv) then
-    if sv.imagExactUInt <= SM_INT_MAX_U then
-      outC.kind = RSK_SMINT
-      outC.intValue = SmCInt(sv.imagExactUInt)
-    else
-      outC.kind = RSK_SMUINT
-      outC.uintValue = sv.imagExactUInt
-    end if
+    RawCartesianAssignExactUIntPreferInt(sv.imagExactUInt, outC)
     exit sub
   end if
   if sv.imagExactInt <> 0 orelse sv.imagExactUInt <> 0 then
     if sv.imagExactInt <> 0 then
-      outC.kind = RSK_SMINT
-      outC.intValue = sv.imagExactInt
-    elseif sv.imagExactUInt <= SM_INT_MAX_U then
-      outC.kind = RSK_SMINT
-      outC.intValue = SmCInt(sv.imagExactUInt)
+      RawCartesianAssignExactInt(sv.imagExactInt, outC)
     else
-      outC.kind = RSK_SMUINT
-      outC.uintValue = sv.imagExactUInt
+      RawCartesianAssignExactUIntPreferInt(sv.imagExactUInt, outC)
     end if
     exit sub
   end if
@@ -14785,7 +13345,7 @@ private function TryParseAssignBracket(byref baseValue as EvalValue, byref index
     return FALSE
   end if
   ApplyUnknownNameErrors()
-  if gSession.parseError then return FALSE
+  if NestParseStopped() then return FALSE
   SetParseErrorById(PARSE_ERR_CANNOT_ASSIGN_TO_AN_ARRAY_SLICE)
   return FALSE
 end function
@@ -14889,7 +13449,7 @@ private function TryEvaluateElementAssignStatement(byref result as SmFloat, byre
   dim indexValue as EvalValue
   if TryParseAssignBracket(baseV, indexValue) = FALSE then return FALSE
   ApplyUnknownNameErrors()
-  if gSession.parseError then return FALSE
+  if NestParseStopped() then return FALSE
   dim idxInt as SmInt
   if TryGetArrayIndexIntFromEvalValue(indexValue, idxInt) = FALSE then return FALSE
   dim arrLen as Integer = ValueArrayLen(baseV)
@@ -14902,9 +13462,9 @@ private function TryEvaluateElementAssignStatement(byref result as SmFloat, byre
   end if
   gSession.pStream += 1
   dim rhs as EvalValue
-  if NestRunFromStreamToEnd(rhs) orelse gSession.parseError then return FALSE
+  if NestRunFromStreamToEnd(rhs) orelse NestParseStopped() then return FALSE
   ApplyUnknownNameErrors()
-  if gSession.parseError then return FALSE
+  if NestParseStopped() then return FALSE
   if ElementAssignRejectsTimeMix(baseV, rhs) then return FALSE
   dim newV as EvalValue
   dim vIdx as Integer = FindVariableIndex(varName)
@@ -14978,6 +13538,14 @@ private function TryEvaluateStatementCore(byref exprInput as String, byref resul
       dim varName as String = ConsumeIdentTokenFromStream()
       SkipSpaces()
       if gSession.pStream[0] = CHAR_EQUALS andalso gSession.pStream[1] <> CHAR_EQUALS then
+        '' Validate the target before the RHS (same order as C++), so ``pi=`` reports the
+        '' reserved name even when the RHS is empty.
+        dim assignNameErr as String
+        if TryValidateAssignmentTargetName(varName, assignNameErr) = FALSE then
+          SetValidationError(assignNameErr)
+          gSession.suppressBareFunctionTailHint = savedSuppressTailHint
+          return FALSE
+        end if
         gSession.pStream += 1
         dim afterEq as ZString ptr = gSession.pStream
         if Parser_SupportLambdaFunctions then
@@ -14998,18 +13566,12 @@ private function TryEvaluateStatementCore(byref exprInput as String, byref resul
         end if
         gSession.pStream = afterEq
         dim exprV as EvalValue
-        if NestRunFromStreamToEnd(exprV) orelse gSession.parseError then
+        if NestRunFromStreamToEnd(exprV) orelse NestParseStopped() then
           gSession.suppressBareFunctionTailHint = savedSuppressTailHint
           return FALSE
         end if
         ApplyUnknownNameErrors()
         if gSession.parseError = FALSE then
-          dim assignNameErr as String
-          if TryValidateAssignmentTargetName(varName, assignNameErr) = FALSE then
-            SetValidationError(assignNameErr)
-            gSession.suppressBareFunctionTailHint = savedSuppressTailHint
-            return FALSE
-          end if
           RemoveUserFunctionByName(varName)
           SetVariable(varName, exprV)
           SetAnsValue(exprV)
@@ -15067,7 +13629,7 @@ private function TryEvaluateStatementCore(byref exprInput as String, byref resul
   dim bodyOff as Integer = CInt(gSession.pStream - StrPtr(exprInput))
   dim bodyText as String = Mid(exprInput, bodyOff + 1)
   dim nestErr as Boolean = NestRun(bodyText, outV)
-  if nestErr orelse gSession.parseError then
+  if nestErr orelse NestParseStopped() then
     gSession.suppressBareFunctionTailHint = savedSuppressTailHint
     return FALSE
   end if
