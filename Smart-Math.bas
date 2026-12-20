@@ -40,6 +40,10 @@ const CF_UNICODETEXT = 13
 #ifndef CP_UTF8
 const CP_UTF8 = 65001
 #endif
+#ifndef WM_APP
+const WM_APP = &h8000
+#endif
+const WM_SMARTMATH_UPDATEANN = WM_APP + &h51
 
 dim shared as HINSTANCE hInst
 dim shared as NppData nppData
@@ -57,8 +61,12 @@ dim shared as wstring * MAX_PATH documentationFilePath ' set by initCommonPaths(
 redim shared g_annText(0 to 0) as string
 redim shared g_cachedLineText(0 to 0) as string
 redim shared g_cachedResult(0 to 0) as string
+dim shared as boolean g_annUpdatePending = FALSE
+dim shared as integer g_annDirtyFromLine = -1
 
 declare sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as integer = -1)
+declare sub ScheduleDeferredAnnotationUpdate(byval startLine as integer)
+declare sub FlushDeferredAnnotationUpdate()
 declare function getSmartMathUdlId() as UINT
 declare sub ApplySmartMathUDL(byval forceExact as boolean = FALSE)
 declare sub SetPrecision(p as integer, byval saveConfig as boolean)
@@ -383,6 +391,10 @@ function TryCopyResultAtClientPoint(byval hScintilla as HWND, byval x as integer
 end function
 
 function SciSubclassProc(byval hWnd as HWND, byval uMsg as UINT, byval wParam as WPARAM, byval lParam as LPARAM) as LRESULT
+  if uMsg = WM_SMARTMATH_UPDATEANN then
+    FlushDeferredAnnotationUpdate()
+    return 0
+  end if
   if uMsg = WM_LBUTTONDBLCLK then
     if Config_IsFileEnabled(GetCurrentPath()) then
       dim as integer x = cint(cshort(loword(lParam)))
@@ -527,6 +539,52 @@ sub InvalidateAnnotationCache()
   g_cachePath = ""
 end sub
 
+sub ScheduleDeferredAnnotationUpdate(byval startLine as integer)
+  dim as HWND hSci
+
+  if startLine < 0 then startLine = 0
+  if (g_annDirtyFromLine < 0) orelse (startLine < g_annDirtyFromLine) then
+    g_annDirtyFromLine = startLine
+  end if
+  if g_annUpdatePending then exit sub
+
+  EnsureSciHooked()
+  hSci = GetCurrentScintilla()
+  if hSci = 0 then
+    FlushDeferredAnnotationUpdate()
+    exit sub
+  end if
+
+  g_annUpdatePending = TRUE
+  if PostMessage(hSci, WM_SMARTMATH_UPDATEANN, 0, 0) = 0 then
+    g_annUpdatePending = FALSE
+    FlushDeferredAnnotationUpdate()
+  end if
+end sub
+
+sub FlushDeferredAnnotationUpdate()
+  dim as integer dirtyFrom
+
+  g_annUpdatePending = FALSE
+  if isNppClosing then
+    g_annDirtyFromLine = -1
+    exit sub
+  end if
+  if Config_IsFileEnabled(GetCurrentPath()) = FALSE then
+    g_annDirtyFromLine = -1
+    exit sub
+  end if
+
+  dirtyFrom = g_annDirtyFromLine
+  if dirtyFrom < 0 then exit sub
+  g_annDirtyFromLine = -1
+
+  UpdateAnnotations(FALSE, dirtyFrom)
+  if g_annDirtyFromLine >= 0 then
+    ScheduleDeferredAnnotationUpdate(g_annDirtyFromLine)
+  end if
+end sub
+
 sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as integer = -1)
   dim as string curPath = GetCurrentPath()
   if Config_IsFileEnabled(curPath) = FALSE then exit sub
@@ -613,6 +671,9 @@ sub UpdateUIState()
 
   SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(0)._cmdID, iif(isEnabled, 1, 0))
 
+  ' Drop a deferred edit from the previous file/enabled state. The queued
+  ' WM_SMARTMATH_UPDATEANN still runs and clears g_annUpdatePending.
+  g_annDirtyFromLine = -1
   InvalidateAnnotationCache()
 
   if isEnabled then
@@ -869,13 +930,15 @@ sub beNotified(byval pNotify as SCNotification ptr) export
         if hSciMod <> 0 then
           startLine = SendMessage(hSciMod, SCI_LINEFROMPOSITION, pNotify->position, 0)
         end if
-        UpdateAnnotations(FALSE, startLine)
+        ScheduleDeferredAnnotationUpdate(startLine)
       end if
     end if
 
   elseif pNotify->nmhdr.code = NPPN_BEFORESHUTDOWN _
       orelse pNotify->nmhdr.code = NPPN_SHUTDOWN then
     isNppClosing = TRUE
+    g_annUpdatePending = FALSE
+    g_annDirtyFromLine = -1
     UnhookSci()
 
   elseif pNotify->nmhdr.code = NPPN_FILEBEFORECLOSE then
