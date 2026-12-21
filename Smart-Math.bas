@@ -40,11 +40,11 @@ const CF_UNICODETEXT = 13
 #ifndef CP_UTF8
 const CP_UTF8 = 65001
 #endif
-#ifndef WM_APP
-const WM_APP = &h8000
-#endif
-const WM_SMARTMATH_UPDATEANN = WM_APP + &h51
 
+const SMM_UPDATEANN = &h51
+
+dim shared as wstring * 16 g_pluginName = PLUGIN_NAME
+dim shared as wstring * 20 g_pluginDllName = wstr("SmartMath.dll")
 dim shared as HINSTANCE hInst
 dim shared as NppData nppData
 dim shared as FuncItem funcItems(NB_FUNC - 1)
@@ -63,6 +63,7 @@ redim shared g_cachedLineText(0 to 0) as string
 redim shared g_cachedResult(0 to 0) as string
 dim shared as boolean g_annUpdatePending = FALSE
 dim shared as integer g_annDirtyFromLine = -1
+dim shared as CommunicationInfo g_commInfoUpdateAnn
 
 declare sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as integer = -1)
 declare sub ScheduleDeferredAnnotationUpdate(byval startLine as integer)
@@ -196,7 +197,7 @@ private sub verifySyntaxFilesExist()
              wchr(13, 10) & smartmathDllDir & "\"
     end if
 
-    MessageBoxW(nppData._nppHandle, @msg, PLUGIN_NAME, MB_OK or MB_ICONWARNING)
+    MessageBoxW(nppData._nppHandle, @msg, @g_pluginName, MB_OK or MB_ICONWARNING)
   end if
 end sub
 
@@ -391,10 +392,6 @@ function TryCopyResultAtClientPoint(byval hScintilla as HWND, byval x as integer
 end function
 
 function SciSubclassProc(byval hWnd as HWND, byval uMsg as UINT, byval wParam as WPARAM, byval lParam as LPARAM) as LRESULT
-  if uMsg = WM_SMARTMATH_UPDATEANN then
-    FlushDeferredAnnotationUpdate()
-    return 0
-  end if
   if uMsg = WM_LBUTTONDBLCLK then
     if Config_IsFileEnabled(GetCurrentPath()) then
       dim as integer x = cint(cshort(loword(lParam)))
@@ -540,23 +537,15 @@ sub InvalidateAnnotationCache()
 end sub
 
 sub ScheduleDeferredAnnotationUpdate(byval startLine as integer)
-  dim as HWND hSci
-
   if startLine < 0 then startLine = 0
   if (g_annDirtyFromLine < 0) orelse (startLine < g_annDirtyFromLine) then
     g_annDirtyFromLine = startLine
   end if
   if g_annUpdatePending then exit sub
 
-  EnsureSciHooked()
-  hSci = GetCurrentScintilla()
-  if hSci = 0 then
-    FlushDeferredAnnotationUpdate()
-    exit sub
-  end if
-
   g_annUpdatePending = TRUE
-  if PostMessage(hSci, WM_SMARTMATH_UPDATEANN, 0, 0) = 0 then
+  ' posting SMM_UPDATEANN:
+  if PostMessage(nppData._nppHandle, NPPM_MSGTOPLUGIN, cast(WPARAM, @g_pluginDllName), cast(LPARAM, @g_commInfoUpdateAnn)) = 0 then
     g_annUpdatePending = FALSE
     FlushDeferredAnnotationUpdate()
   end if
@@ -672,7 +661,7 @@ sub UpdateUIState()
   SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(0)._cmdID, iif(isEnabled, 1, 0))
 
   ' Drop a deferred edit from the previous file/enabled state. The queued
-  ' WM_SMARTMATH_UPDATEANN still runs and clears g_annUpdatePending.
+  ' SMM_UPDATEANN still runs and clears g_annUpdatePending.
   g_annDirtyFromLine = -1
   InvalidateAnnotationCache()
 
@@ -758,7 +747,7 @@ sub ShowDocumentation cdecl()
   dim as wstring * (MAX_PATH + 64) sMsg
   if GetFileAttributesW(@documentationFilePath) = INVALID_FILE_ATTRIBUTES then
     sMsg = "The file does not exist:" & wchr(13, 10) & documentationFilePath
-    MessageBoxW(nppData._nppHandle, @sMsg, PLUGIN_NAME, MB_OK or MB_ICONWARNING)
+    MessageBoxW(nppData._nppHandle, @sMsg, @g_pluginName, MB_OK or MB_ICONWARNING)
     exit sub
   end if
   SendMessage(nppData._nppHandle, NPPM_DOOPEN, 0, cast(LPARAM, @documentationFilePath))
@@ -772,10 +761,14 @@ extern "C"
 
 sub setInfo(byval notpadPlusData as NppData) export
   nppData = notpadPlusData
+  ' will be used by NPPM_MSGTOPLUGIN:
+  g_commInfoUpdateAnn.internalMsg = SMM_UPDATEANN
+  g_commInfoUpdateAnn.srcModuleName = @g_pluginDllName
+  g_commInfoUpdateAnn.info = NULL
 end sub
 
 function getName() as const wstring ptr export
-  return @PLUGIN_NAME
+  return @g_pluginName
 end function
 
 function getFuncsArray(byval nbF as integer ptr) as FuncItem ptr export
@@ -960,6 +953,17 @@ sub beNotified(byval pNotify as SCNotification ptr) export
 end sub
 
 function messageProc(byval uMsg as UINT, byval wParam as WPARAM, byval lParam as LPARAM) as LRESULT export
+  if uMsg = NPPM_MSGTOPLUGIN then
+    ' SmartMath-specific NPPM_MSGTOPLUGIN is processed here
+    ' MessageBoxA(nppData._nppHandle, "NPPM_MSGTOPLUGIN", "SmartMath", MB_OK)
+    if lParam <> 0 then
+      dim pCommInfo as CommunicationInfo ptr = cast(CommunicationInfo ptr, lParam)
+      if pCommInfo->internalMsg = SMM_UPDATEANN then
+        ' MessageBoxA(nppData._nppHandle, "NPPM_MSGTOPLUGIN, lParam, SMM_UPDATEANN", "SmartMath", MB_OK)
+        FlushDeferredAnnotationUpdate()
+      end if
+    end if
+  end if
   return TRUE
 end function
 

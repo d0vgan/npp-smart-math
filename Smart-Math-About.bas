@@ -2,7 +2,7 @@
 #include "win/shellapi.bi"
 
 sub ShowAboutDialog(byval hWnd as HWND)
-  dim sAbout as WString * 1024
+  dim sAbout as wstring * 1024
   sAbout = "SmartMath Plugin" & wchr(13, 10) & _
            "Real-time Mathematics for Notepad++" & wchr(13, 10, 13, 10) & _
            "Transform Notepad++ into a high-performance scratchpad." & wchr(13, 10, 13, 10) & _

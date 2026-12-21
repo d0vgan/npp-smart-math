@@ -121,4 +121,11 @@ const NPPN_FILEDELETEFAILED = (NPPN_FIRST + 25)
 const NPPN_FILEDELETED = (NPPN_FIRST + 26)
 const NPPN_DARKMODECHANGED = (NPPN_FIRST + 27)
 
+'' BOOL NPPM_MSGTOPLUGIN(wchar_t *destModuleName, CommunicationInfo *info)
+type CommunicationInfo
+  internalMsg as long ' corresponds to 32-bit `int` in C!
+  srcModuleName as const wstring ptr
+  info as any ptr
+end type
+
 #endif
