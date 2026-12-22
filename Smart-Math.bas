@@ -43,8 +43,6 @@ const CP_UTF8 = 65001
 
 const SMM_UPDATEANN = &h51
 
-dim shared as wstring * 16 g_pluginName = PLUGIN_NAME
-dim shared as wstring * 20 g_pluginDllName = wstr("SmartMath.dll")
 dim shared as HINSTANCE hInst
 dim shared as NppData nppData
 dim shared as FuncItem funcItems(NB_FUNC - 1)
@@ -58,6 +56,8 @@ dim shared as UINT g_smartMathUdlCmdId = 0 ' the expected one (either standard o
 dim shared as wstring * MAX_PATH nppRootDir ' set by initCommonPaths()
 dim shared as wstring * MAX_PATH smartmathDllDir ' set by initCommonPaths()
 dim shared as wstring * MAX_PATH documentationFilePath ' set by initCommonPaths()
+dim shared as wstring * 32 pluginDllName ' set by initCommonPaths()
+dim shared as wstring * 16 g_pluginName = PLUGIN_NAME
 redim shared g_annText(0 to 0) as string
 redim shared g_cachedLineText(0 to 0) as string
 redim shared g_cachedResult(0 to 0) as string
@@ -124,16 +124,19 @@ private sub initCommonPaths(hNppWnd as HWND)
     end if
   end if
 
+  pluginDllName[0] = 0
   smartmathDllDir[0] = 0
   GetModuleFileNameW(hInst, @smartmathDllDir, MAX_PATH)
   iLen = Len(smartmathDllDir)
   for i = iLen - 1 to 0 step -1
     ch = smartmathDllDir[i]
     if ch = asc("\") orelse ch = asc("/") then
+      pluginDllName = Mid(smartmathDllDir, i+2) ' Mid is 1-based
       smartmathDllDir[i] = 0 ' truncate at the last slash
       exit for
     end if
   next i
+  ' MessageBoxW(nppData._nppHandle, "'" & pluginDllName & "'", PLUGIN_NAME, MB_OK)
 
   documentationFilePath = smartmathDllDir & "\doc\" & DOCUMENTATION_FILE_NAME
   if GetFileAttributesW(@documentationFilePath) <> INVALID_FILE_ATTRIBUTES then exit sub
@@ -545,7 +548,7 @@ sub ScheduleDeferredAnnotationUpdate(byval startLine as integer)
 
   g_annUpdatePending = TRUE
   ' posting SMM_UPDATEANN:
-  if PostMessageW(nppData._nppHandle, NPPM_MSGTOPLUGIN, cast(WPARAM, @g_pluginDllName), cast(LPARAM, @g_commInfoUpdateAnn)) = 0 then
+  if PostMessageW(nppData._nppHandle, NPPM_MSGTOPLUGIN, cast(WPARAM, @pluginDllName), cast(LPARAM, @g_commInfoUpdateAnn)) = 0 then
     g_annUpdatePending = FALSE
     FlushDeferredAnnotationUpdate()
   end if
@@ -763,7 +766,7 @@ sub setInfo(byval notpadPlusData as NppData) export
   nppData = notpadPlusData
   ' will be used by NPPM_MSGTOPLUGIN:
   g_commInfoUpdateAnn.internalMsg = SMM_UPDATEANN
-  g_commInfoUpdateAnn.srcModuleName = @g_pluginDllName
+  g_commInfoUpdateAnn.srcModuleName = @pluginDllName
   g_commInfoUpdateAnn.info = NULL
 end sub
 
