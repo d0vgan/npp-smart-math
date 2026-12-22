@@ -76,7 +76,7 @@ declare function SciSubclassProc(byval hWnd as HWND, byval uMsg as UINT, byval w
 
 sub DllLoad() constructor
   const cFlags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS or GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
-  GetModuleHandleEx(cFlags, cast(any ptr, @DllLoad), @hInst)
+  GetModuleHandleExW(cFlags, cast(any ptr, @DllLoad), @hInst)
 end sub
 
 function getSmartMathUdlId() as UINT
@@ -86,8 +86,8 @@ function getSmartMathUdlId() as UINT
   dim as HMENU hMenu = GetMenu(nppData._nppHandle)
   if hMenu = 0 then return 0
 
-  isDarkMode = SendMessage(nppData._nppHandle, NPPM_ISDARKMODEENABLED, 0, 0) <> 0
-  nUdl = SendMessage(nppData._nppHandle, NPPM_GETNBUSERLANG, 0, cast(LPARAM, @firstUdlId))
+  isDarkMode = SendMessageW(nppData._nppHandle, NPPM_ISDARKMODEENABLED, 0, 0) <> 0
+  nUdl = SendMessageW(nppData._nppHandle, NPPM_GETNBUSERLANG, 0, cast(LPARAM, @firstUdlId))
   if nUdl <= 0 then return 0
 
   g_smartMathUdlStandardCmdId = 0
@@ -115,7 +115,7 @@ private sub initCommonPaths(hNppWnd as HWND)
   dim as ushort ch
 
   nppRootDir[0] = 0
-  SendMessage(hNppWnd, NPPM_GETNPPDIRECTORY, MAX_PATH, cast(LPARAM, @nppRootDir))
+  SendMessageW(hNppWnd, NPPM_GETNPPDIRECTORY, MAX_PATH, cast(LPARAM, @nppRootDir))
   iLen = Len(nppRootDir)
   if iLen > 0 then
     ch = nppRootDir[iLen - 1]
@@ -212,7 +212,7 @@ sub ApplySmartMathUDL(byval forceExact as boolean = FALSE)
     uState = GetMenuState(hMenu, otherCmdId, MF_BYCOMMAND)
     if (uState and MF_CHECKED) <> 0 then exit sub ' the other is already checked
   end if
-  SendMessage(nppData._nppHandle, NPPM_MENUCOMMAND, 0, g_smartMathUdlCmdId)
+  SendMessageW(nppData._nppHandle, NPPM_MENUCOMMAND, 0, g_smartMathUdlCmdId)
 end sub
 
 function FindMyPluginMenu() as HMENU
@@ -248,7 +248,7 @@ sub OrganizeMenu()
 
   for i = 0 to MAX_PREC
     RemoveMenu(hMyMenu, funcItems(IDX_PREC0 + i)._cmdID, MF_BYCOMMAND)
-    AppendMenu(hSubMenuDecimal, MF_STRING, funcItems(IDX_PREC0 + i)._cmdID, wstr(str(i)))
+    AppendMenuW(hSubMenuDecimal, MF_STRING, funcItems(IDX_PREC0 + i)._cmdID, wstr(str(i)))
   next i
 
   dim as integer nItems = GetMenuItemCount(hMyMenu)
@@ -266,32 +266,32 @@ sub OrganizeMenu()
     insertPos = nItems
   end if
   if insertPos >= 0 then
-    InsertMenu(hMyMenu, insertPos, MF_BYPOSITION or MF_STRING or MF_POPUP, cast(UINT_PTR, hSubMenuDecimal), wstr("Decimal Places"))
+    InsertMenuW(hMyMenu, insertPos, MF_BYPOSITION or MF_STRING or MF_POPUP, cast(UINT_PTR, hSubMenuDecimal), wstr("Decimal Places"))
   else
-    AppendMenu(hMyMenu, MF_STRING or MF_POPUP, cast(UINT_PTR, hSubMenuDecimal), wstr("Decimal Places"))
+    AppendMenuW(hMyMenu, MF_STRING or MF_POPUP, cast(UINT_PTR, hSubMenuDecimal), wstr("Decimal Places"))
   end if
-  ModifyMenu(hMyMenu, funcItems(IDX_SEPARATOR1)._cmdID, MF_BYCOMMAND or MF_SEPARATOR, funcItems(IDX_SEPARATOR1)._cmdID, NULL)
-  ModifyMenu(hMyMenu, funcItems(IDX_SEPARATOR2)._cmdID, MF_BYCOMMAND or MF_SEPARATOR, funcItems(IDX_SEPARATOR2)._cmdID, NULL)
+  ModifyMenuW(hMyMenu, funcItems(IDX_SEPARATOR1)._cmdID, MF_BYCOMMAND or MF_SEPARATOR, funcItems(IDX_SEPARATOR1)._cmdID, NULL)
+  ModifyMenuW(hMyMenu, funcItems(IDX_SEPARATOR2)._cmdID, MF_BYCOMMAND or MF_SEPARATOR, funcItems(IDX_SEPARATOR2)._cmdID, NULL)
   DrawMenuBar(nppData._nppHandle)
   SetPrecision(Config_GetDecimalPlaces(), FALSE)
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_USETHOUSANDS)._cmdID, iif(Config_GetUseThousandsSep(), 1, 0))
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_COMPLEX)._cmdID, iif(Config_GetSupportComplexNumbers(), 1, 0))
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SHOWERRORS)._cmdID, iif(Config_GetShowErrors(), 1, 0))
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SYNTAXHIGHLIGHT)._cmdID, iif(Config_GetSyntaxHighlight(), 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_USETHOUSANDS)._cmdID, iif(Config_GetUseThousandsSep(), 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_COMPLEX)._cmdID, iif(Config_GetSupportComplexNumbers(), 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SHOWERRORS)._cmdID, iif(Config_GetShowErrors(), 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SYNTAXHIGHLIGHT)._cmdID, iif(Config_GetSyntaxHighlight(), 1, 0))
 end sub
 
 function GetCurrentPath() as string
   dim as integer bufferID
   dim as wstring * (MAX_PATH*2) fullPath
-  bufferID = SendMessage(nppData._nppHandle, NPPM_GETCURRENTBUFFERID, 0, 0)
-  SendMessage(nppData._nppHandle, NPPM_GETFULLPATHFROMBUFFERID, bufferID, cast(LPARAM, @fullPath))
+  bufferID = SendMessageW(nppData._nppHandle, NPPM_GETCURRENTBUFFERID, 0, 0)
+  SendMessageW(nppData._nppHandle, NPPM_GETFULLPATHFROMBUFFERID, bufferID, cast(LPARAM, @fullPath))
   return str(fullPath)
 end function
 
 function GetCurrentScintilla() as HWND
   dim as integer iCurView
   if nppData._nppHandle = 0 then return 0
-  iCurView = SendMessage(nppData._nppHandle, NPPM_GETCURRENTVIEW, 0, 0)
+  iCurView = SendMessageW(nppData._nppHandle, NPPM_GETCURRENTVIEW, 0, 0)
   if iCurView = 0 then return nppData._scintillaMainHandle
   return nppData._scintillaSecondHandle
 end function
@@ -301,14 +301,14 @@ function GetScintillaLineText(byval hScintilla as HWND, byval lineIdx as integer
   dim as zstring ptr pLineBuf
   dim as string sLine
 
-  lineBufLen = SendMessage(hScintilla, SCI_LINELENGTH, lineIdx, 0)
+  lineBufLen = SendMessageW(hScintilla, SCI_LINELENGTH, lineIdx, 0)
   if lineBufLen <= 0 then return ""
-  iStart = SendMessage(hScintilla, SCI_POSITIONFROMLINE, lineIdx, 0)
-  iEnd = SendMessage(hScintilla, SCI_GETLINEENDPOSITION, lineIdx, 0)
+  iStart = SendMessageW(hScintilla, SCI_POSITIONFROMLINE, lineIdx, 0)
+  iEnd = SendMessageW(hScintilla, SCI_GETLINEENDPOSITION, lineIdx, 0)
   lineContentLen = iEnd - iStart
 
   pLineBuf = callocate(lineBufLen + 1)
-  SendMessage(hScintilla, SCI_GETLINE, lineIdx, cast(LPARAM, pLineBuf))
+  SendMessageW(hScintilla, SCI_GETLINE, lineIdx, cast(LPARAM, pLineBuf))
   if lineContentLen < lineBufLen then
     pLineBuf[lineContentLen] = 0
   else
@@ -340,14 +340,14 @@ function GetEolAnnotationText(byval hScintilla as HWND, byval lineIdx as integer
   dim as zstring ptr pBuf
   dim as string sText
   if (hScintilla = 0) orelse (lineIdx < 0) then return ""
-  nLen = SendMessage(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, 0)
+  nLen = SendMessageW(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, 0)
   if nLen < 0 then nLen = 0
   if nLen > 65536 then nLen = 65536
   nAlloc = nLen
   if nAlloc < 1 then nAlloc = 4096
   pBuf = callocate(nAlloc + 1)
   if pBuf = 0 then return ""
-  nGot = SendMessage(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, cast(LPARAM, pBuf))
+  nGot = SendMessageW(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, cast(LPARAM, pBuf))
   if nGot <= 0 then
     deallocate(pBuf)
     return ""
@@ -362,17 +362,17 @@ end function
 function LineFromClientY(byval hScintilla as HWND, byval y as integer) as integer
   dim as integer lineH, firstVis, firstDoc, firstPos, y0, vis, nLines, lineIdx
   if hScintilla = 0 then return 0
-  nLines = SendMessage(hScintilla, SCI_GETLINECOUNT, 0, 0)
+  nLines = SendMessageW(hScintilla, SCI_GETLINECOUNT, 0, 0)
   if nLines <= 0 then return 0
-  lineH = SendMessage(hScintilla, SCI_TEXTHEIGHT, 0, 0)
+  lineH = SendMessageW(hScintilla, SCI_TEXTHEIGHT, 0, 0)
   if lineH < 1 then lineH = 1
-  firstVis = SendMessage(hScintilla, SCI_GETFIRSTVISIBLELINE, 0, 0)
-  firstDoc = SendMessage(hScintilla, SCI_DOCLINEFROMVISIBLE, firstVis, 0)
-  firstPos = SendMessage(hScintilla, SCI_POSITIONFROMLINE, firstDoc, 0)
-  y0 = SendMessage(hScintilla, SCI_POINTYFROMPOSITION, 0, firstPos)
+  firstVis = SendMessageW(hScintilla, SCI_GETFIRSTVISIBLELINE, 0, 0)
+  firstDoc = SendMessageW(hScintilla, SCI_DOCLINEFROMVISIBLE, firstVis, 0)
+  firstPos = SendMessageW(hScintilla, SCI_POSITIONFROMLINE, firstDoc, 0)
+  y0 = SendMessageW(hScintilla, SCI_POINTYFROMPOSITION, 0, firstPos)
   vis = firstVis + (y - y0) \ lineH
   if vis < 0 then vis = 0
-  lineIdx = SendMessage(hScintilla, SCI_DOCLINEFROMVISIBLE, vis, 0)
+  lineIdx = SendMessageW(hScintilla, SCI_DOCLINEFROMVISIBLE, vis, 0)
   if lineIdx < 0 then lineIdx = 0
   if lineIdx >= nLines then lineIdx = nLines - 1
   return lineIdx
@@ -382,12 +382,12 @@ function TryCopyResultAtClientPoint(byval hScintilla as HWND, byval x as integer
   dim as integer lineIdx, lineEnd, xLineEnd, caretPos
   if hScintilla = 0 then return FALSE
   lineIdx = LineFromClientY(hScintilla, y)
-  lineEnd = SendMessage(hScintilla, SCI_GETLINEENDPOSITION, lineIdx, 0)
-  xLineEnd = SendMessage(hScintilla, SCI_POINTXFROMPOSITION, 0, lineEnd)
+  lineEnd = SendMessageW(hScintilla, SCI_GETLINEENDPOSITION, lineIdx, 0)
+  xLineEnd = SendMessageW(hScintilla, SCI_POINTXFROMPOSITION, 0, lineEnd)
   if x < xLineEnd then return FALSE
   if CopyResultForLine(hScintilla, lineIdx) = FALSE then return FALSE
-  caretPos = SendMessage(hScintilla, SCI_GETCURRENTPOS, 0, 0)
-  SendMessage(hScintilla, SCI_SETEMPTYSELECTION, caretPos, 0)
+  caretPos = SendMessageW(hScintilla, SCI_GETCURRENTPOS, 0, 0)
+  SendMessageW(hScintilla, SCI_SETEMPTYSELECTION, caretPos, 0)
   return TRUE
 end function
 
@@ -400,17 +400,17 @@ function SciSubclassProc(byval hWnd as HWND, byval uMsg as UINT, byval wParam as
     end if
   end if
   if oldSciProc <> 0 then
-    return CallWindowProc(oldSciProc, hWnd, uMsg, wParam, lParam)
+    return CallWindowProcW(oldSciProc, hWnd, uMsg, wParam, lParam)
   end if
-  return DefWindowProc(hWnd, uMsg, wParam, lParam)
+  return DefWindowProcW(hWnd, uMsg, wParam, lParam)
 end function
 
 sub HookScintilla(byval hSci as HWND)
   dim as WNDPROC cur, prev
   if hSci = 0 then exit sub
-  cur = cast(WNDPROC, GetWindowLongPtr(hSci, GWLP_WNDPROC))
+  cur = cast(WNDPROC, GetWindowLongPtrW(hSci, GWLP_WNDPROC))
   if cur = @SciSubclassProc then exit sub
-  prev = cast(WNDPROC, SetWindowLongPtr(hSci, GWLP_WNDPROC, cast(LONG_PTR, @SciSubclassProc)))
+  prev = cast(WNDPROC, SetWindowLongPtrW(hSci, GWLP_WNDPROC, cast(LONG_PTR, @SciSubclassProc)))
   if oldSciProc = 0 then oldSciProc = prev
 end sub
 
@@ -422,13 +422,13 @@ end sub
 sub UnhookSci()
   if oldSciProc = 0 then exit sub
   if nppData._scintillaMainHandle <> 0 then
-    if cast(WNDPROC, GetWindowLongPtr(nppData._scintillaMainHandle, GWLP_WNDPROC)) = @SciSubclassProc then
-      SetWindowLongPtr(nppData._scintillaMainHandle, GWLP_WNDPROC, cast(LONG_PTR, oldSciProc))
+    if cast(WNDPROC, GetWindowLongPtrW(nppData._scintillaMainHandle, GWLP_WNDPROC)) = @SciSubclassProc then
+      SetWindowLongPtrW(nppData._scintillaMainHandle, GWLP_WNDPROC, cast(LONG_PTR, oldSciProc))
     end if
   end if
   if nppData._scintillaSecondHandle <> 0 then
-    if cast(WNDPROC, GetWindowLongPtr(nppData._scintillaSecondHandle, GWLP_WNDPROC)) = @SciSubclassProc then
-      SetWindowLongPtr(nppData._scintillaSecondHandle, GWLP_WNDPROC, cast(LONG_PTR, oldSciProc))
+    if cast(WNDPROC, GetWindowLongPtrW(nppData._scintillaSecondHandle, GWLP_WNDPROC)) = @SciSubclassProc then
+      SetWindowLongPtrW(nppData._scintillaSecondHandle, GWLP_WNDPROC, cast(LONG_PTR, oldSciProc))
     end if
   end if
   oldSciProc = 0
@@ -474,16 +474,16 @@ end function
 sub EnsureErrorAnnotationStyle(byval hScintilla as HWND)
   dim as integer styleOffset, badFore
   if hScintilla = 0 then exit sub
-  styleOffset = SendMessage(hScintilla, SCI_EOLANNOTATIONGETSTYLEOFFSET, 0, 0)
+  styleOffset = SendMessageW(hScintilla, SCI_EOLANNOTATIONGETSTYLEOFFSET, 0, 0)
   if styleOffset = 0 then
-    styleOffset = SendMessage(hScintilla, SCI_ALLOCATEEXTENDEDSTYLES, 2, 0)
+    styleOffset = SendMessageW(hScintilla, SCI_ALLOCATEEXTENDEDSTYLES, 2, 0)
     if styleOffset > 0 then
-      SendMessage(hScintilla, SCI_EOLANNOTATIONSETSTYLEOFFSET, styleOffset, 0)
+      SendMessageW(hScintilla, SCI_EOLANNOTATIONSETSTYLEOFFSET, styleOffset, 0)
     end if
   end if
   if styleOffset > 0 then
-    badFore = SendMessage(hScintilla, SCI_STYLEGETFORE, STYLE_BRACEBAD, 0)
-    SendMessage(hScintilla, SCI_STYLESETFORE, styleOffset + ANN_STYLE_ERROR, badFore)
+    badFore = SendMessageW(hScintilla, SCI_STYLEGETFORE, STYLE_BRACEBAD, 0)
+    SendMessageW(hScintilla, SCI_STYLESETFORE, styleOffset + ANN_STYLE_ERROR, badFore)
   end if
 end sub
 
@@ -513,22 +513,22 @@ sub SetLineAnnotation(byval hScintilla as HWND, byval lineIdx as integer, byval 
   dim as integer annStyle = AnnotationStyleForText(sText)
   if (lineIdx >= 0) andalso (lineIdx <= ubound(g_annText)) then
     g_annText(lineIdx) = sResText
-    SendMessage(hScintilla, SCI_EOLANNOTATIONSETTEXT, lineIdx, cast(LPARAM, strptr(sResText)))
+    SendMessageW(hScintilla, SCI_EOLANNOTATIONSETTEXT, lineIdx, cast(LPARAM, strptr(sResText)))
   else
-    SendMessage(hScintilla, SCI_EOLANNOTATIONSETTEXT, lineIdx, cast(LPARAM, strptr(sResText)))
+    SendMessageW(hScintilla, SCI_EOLANNOTATIONSETTEXT, lineIdx, cast(LPARAM, strptr(sResText)))
   end if
   if (annStyle = ANN_STYLE_ERROR) andalso _
-     (SendMessage(hScintilla, SCI_EOLANNOTATIONGETSTYLEOFFSET, 0, 0) = 0) then
+     (SendMessageW(hScintilla, SCI_EOLANNOTATIONGETSTYLEOFFSET, 0, 0) = 0) then
     annStyle = ANN_STYLE_DEFAULT
   end if
-  SendMessage(hScintilla, SCI_EOLANNOTATIONSETSTYLE, lineIdx, annStyle)
+  SendMessageW(hScintilla, SCI_EOLANNOTATIONSETSTYLE, lineIdx, annStyle)
 end sub
 
 sub ClearLineAnnotation(byval hScintilla as HWND, byval lineIdx as integer)
   if (lineIdx >= 0) andalso (lineIdx <= ubound(g_annText)) then
     g_annText(lineIdx) = ""
   end if
-  SendMessage(hScintilla, SCI_EOLANNOTATIONSETTEXT, lineIdx, 0)
+  SendMessageW(hScintilla, SCI_EOLANNOTATIONSETTEXT, lineIdx, 0)
 end sub
 
 sub InvalidateAnnotationCache()
@@ -545,7 +545,7 @@ sub ScheduleDeferredAnnotationUpdate(byval startLine as integer)
 
   g_annUpdatePending = TRUE
   ' posting SMM_UPDATEANN:
-  if PostMessage(nppData._nppHandle, NPPM_MSGTOPLUGIN, cast(WPARAM, @g_pluginDllName), cast(LPARAM, @g_commInfoUpdateAnn)) = 0 then
+  if PostMessageW(nppData._nppHandle, NPPM_MSGTOPLUGIN, cast(WPARAM, @g_pluginDllName), cast(LPARAM, @g_commInfoUpdateAnn)) = 0 then
     g_annUpdatePending = FALSE
     FlushDeferredAnnotationUpdate()
   end if
@@ -588,7 +588,7 @@ sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as int
   if hScintilla = 0 then exit sub
   EnsureErrorAnnotationStyle(hScintilla)
 
-  nLines = SendMessage(hScintilla, SCI_GETLINECOUNT, 0, 0)
+  nLines = SendMessageW(hScintilla, SCI_GETLINECOUNT, 0, 0)
   if nLines < 1 then nLines = 1
 
   oldCount = 0
@@ -614,9 +614,9 @@ sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as int
     end if
   end if
 
-  oldMask = SendMessage(hScintilla, SCI_GETMODEVENTMASK, 0, 0)
-  SendMessage(hScintilla, SCI_SETMODEVENTMASK, 0, 0)
-  SendMessage(hScintilla, SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_STANDARD, 0)
+  oldMask = SendMessageW(hScintilla, SCI_GETMODEVENTMASK, 0, 0)
+  SendMessageW(hScintilla, SCI_SETMODEVENTMASK, 0, 0)
+  SendMessageW(hScintilla, SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_STANDARD, 0)
 
   Parser_ClearVariables()
   Parser_SetSupportComplexNumbers(Config_GetSupportComplexNumbers())
@@ -651,14 +651,14 @@ sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as int
 
   g_cacheReady = TRUE
   g_cachePath = curPath
-  SendMessage(hScintilla, SCI_SETMODEVENTMASK, oldMask, 0)
+  SendMessageW(hScintilla, SCI_SETMODEVENTMASK, oldMask, 0)
 end sub
 
 sub UpdateUIState()
   dim as string curPath = GetCurrentPath()
   dim as boolean isEnabled = Config_IsFileEnabled(curPath)
 
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(0)._cmdID, iif(isEnabled, 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(0)._cmdID, iif(isEnabled, 1, 0))
 
   ' Drop a deferred edit from the previous file/enabled state. The queued
   ' SMM_UPDATEANN still runs and clears g_annUpdatePending.
@@ -671,8 +671,8 @@ sub UpdateUIState()
   else
     dim as HWND hScintilla = GetCurrentScintilla()
     if hScintilla <> 0 then
-      SendMessage(hScintilla, SCI_EOLANNOTATIONCLEARALL, 0, 0)
-      SendMessage(hScintilla, SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_HIDDEN, 0)
+      SendMessageW(hScintilla, SCI_EOLANNOTATIONCLEARALL, 0, 0)
+      SendMessageW(hScintilla, SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_HIDDEN, 0)
     end if
   end if
 end sub
@@ -689,9 +689,9 @@ sub SetPrecision(p as integer, byval saveConfig as boolean)
   Config_SetDecimalPlaces(p)
   dim as integer i
   for i = 0 to MAX_PREC
-    SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_PREC0 + i)._cmdID, 0)
+    SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_PREC0 + i)._cmdID, 0)
   next i
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_PREC0 + p)._cmdID, 1)
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_PREC0 + p)._cmdID, 1)
 
   if saveConfig then Config_Save()
   if Config_IsFileEnabled(GetCurrentPath()) then UpdateAnnotations(TRUE)
@@ -712,7 +712,7 @@ sub ToggleUseThousandsSep cdecl()
   dim as boolean enabled = not Config_GetUseThousandsSep()
   Config_SetUseThousandsSep(enabled)
   Config_Save()
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_USETHOUSANDS)._cmdID, iif(enabled, 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_USETHOUSANDS)._cmdID, iif(enabled, 1, 0))
   if Config_IsFileEnabled(GetCurrentPath()) then UpdateAnnotations(TRUE)
 end sub
 
@@ -720,7 +720,7 @@ sub ToggleComplexNumbers cdecl()
   dim as boolean enabled = not Config_GetSupportComplexNumbers()
   Config_SetSupportComplexNumbers(enabled)
   Config_Save()
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_COMPLEX)._cmdID, iif(enabled, 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_COMPLEX)._cmdID, iif(enabled, 1, 0))
   if Config_IsFileEnabled(GetCurrentPath()) then UpdateAnnotations(TRUE)
 end sub
 
@@ -728,7 +728,7 @@ sub ToggleShowErrors cdecl()
   dim as boolean enabled = not Config_GetShowErrors()
   Config_SetShowErrors(enabled)
   Config_Save()
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SHOWERRORS)._cmdID, iif(enabled, 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SHOWERRORS)._cmdID, iif(enabled, 1, 0))
   if Config_IsFileEnabled(GetCurrentPath()) then UpdateAnnotations(TRUE)
 end sub
 
@@ -736,7 +736,7 @@ sub ToggleSyntaxHighlight cdecl()
   dim as boolean enabled = not Config_GetSyntaxHighlight()
   Config_SetSyntaxHighlight(enabled)
   Config_Save()
-  SendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SYNTAXHIGHLIGHT)._cmdID, iif(enabled, 1, 0))
+  SendMessageW(nppData._nppHandle, NPPM_SETMENUITEMCHECK, funcItems(IDX_SYNTAXHIGHLIGHT)._cmdID, iif(enabled, 1, 0))
   if enabled andalso Config_IsFileEnabled(GetCurrentPath()) then
     verifySyntaxFilesExist()
     ApplySmartMathUDL()
@@ -750,7 +750,7 @@ sub ShowDocumentation cdecl()
     MessageBoxW(nppData._nppHandle, @sMsg, @g_pluginName, MB_OK or MB_ICONWARNING)
     exit sub
   end if
-  SendMessage(nppData._nppHandle, NPPM_DOOPEN, 0, cast(LPARAM, @documentationFilePath))
+  SendMessageW(nppData._nppHandle, NPPM_DOOPEN, 0, cast(LPARAM, @documentationFilePath))
 end sub
 
 sub ShowAbout cdecl()
@@ -876,7 +876,7 @@ sub beNotified(byval pNotify as SCNotification ptr) export
     initCommonPaths(nppData._nppHandle)
     if Config_GetSyntaxHighlight() then verifySyntaxFilesExist()
     EnsureSciHooked()
-    SendMessage(nppData._nppHandle, NPPM_ADDSCNMODIFIEDFLAGS, 0, SC_MOD_TEXT_FLAGS)
+    SendMessageW(nppData._nppHandle, NPPM_ADDSCNMODIFIEDFLAGS, 0, SC_MOD_TEXT_FLAGS)
     UpdateUIState()
 
   elseif pNotify->nmhdr.code = NPPN_TBMODIFICATION then
@@ -892,9 +892,9 @@ sub beNotified(byval pNotify as SCNotification ptr) export
       ReleaseDC(NULL, hdc)
     end if
 
-    dim as HBITMAP hBmp = LoadImage(hInst, MAKEINTRESOURCE(TB_BMP_ID), IMAGE_BITMAP, bmpX, bmpY, LR_LOADTRANSPARENT or LR_LOADMAP3DCOLORS)
-    dim as HICON hIconLight = LoadImage(hInst, MAKEINTRESOURCE(TB_ICON_LIGHT_ID), IMAGE_ICON, icoX, icoY, LR_DEFAULTSIZE)
-    dim as HICON hIconDark = LoadImage(hInst, MAKEINTRESOURCE(TB_ICON_DARK_ID), IMAGE_ICON, icoX, icoY, LR_DEFAULTSIZE)
+    dim as HBITMAP hBmp = LoadImageW(hInst, MAKEINTRESOURCEW(TB_BMP_ID), IMAGE_BITMAP, bmpX, bmpY, LR_LOADTRANSPARENT or LR_LOADMAP3DCOLORS)
+    dim as HICON hIconLight = LoadImageW(hInst, MAKEINTRESOURCEW(TB_ICON_LIGHT_ID), IMAGE_ICON, icoX, icoY, LR_DEFAULTSIZE)
+    dim as HICON hIconDark = LoadImageW(hInst, MAKEINTRESOURCEW(TB_ICON_DARK_ID), IMAGE_ICON, icoX, icoY, LR_DEFAULTSIZE)
 
     if hIconDark = 0 then hIconDark = hIconLight
 
@@ -903,7 +903,7 @@ sub beNotified(byval pNotify as SCNotification ptr) export
     tbIcons.hToolbarIcon = hIconLight
     tbIcons.hToolbarIconDarkMode = hIconDark
 
-    SendMessage(nppData._nppHandle, NPPM_ADDTOOLBARICON_FORDARKMODE, funcItems(0)._cmdID, cast(LPARAM, @tbIcons))
+    SendMessageW(nppData._nppHandle, NPPM_ADDTOOLBARICON_FORDARKMODE, funcItems(0)._cmdID, cast(LPARAM, @tbIcons))
 
   elseif pNotify->nmhdr.code = NPPN_BUFFERACTIVATED then
     UpdateUIState()
@@ -921,7 +921,7 @@ sub beNotified(byval pNotify as SCNotification ptr) export
         dim as HWND hSciMod = GetCurrentScintilla()
         dim as integer startLine = 0
         if hSciMod <> 0 then
-          startLine = SendMessage(hSciMod, SCI_LINEFROMPOSITION, pNotify->position, 0)
+          startLine = SendMessageW(hSciMod, SCI_LINEFROMPOSITION, pNotify->position, 0)
         end if
         ScheduleDeferredAnnotationUpdate(startLine)
       end if
@@ -938,7 +938,7 @@ sub beNotified(byval pNotify as SCNotification ptr) export
     if isNppClosing = FALSE then
       dim as integer bufferID = pNotify->nmhdr.idFrom
       dim as wstring * (MAX_PATH*2) fullPath
-      SendMessage(nppData._nppHandle, NPPM_GETFULLPATHFROMBUFFERID, bufferID, cast(LPARAM, @fullPath))
+      SendMessageW(nppData._nppHandle, NPPM_GETFULLPATHFROMBUFFERID, bufferID, cast(LPARAM, @fullPath))
       Config_DisableFile(str(fullPath))
     end if
 

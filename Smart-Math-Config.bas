@@ -30,8 +30,8 @@ dim shared as HWND hNppWnd
 
 private sub PrepareIniPath()
   dim as wstring * MAX_PATH configDir
-  SendMessage(hNppWnd, NPPM_GETPLUGINSCONFIGDIR, MAX_PATH, cast(LPARAM, @configDir))
-  CreateDirectory(configDir, NULL)
+  SendMessageW(hNppWnd, NPPM_GETPLUGINSCONFIGDIR, MAX_PATH, cast(LPARAM, @configDir))
+  CreateDirectoryW(configDir, NULL)
   iniFilePath = configDir & INI_FILENAME
 end sub
 
