@@ -312,8 +312,6 @@ const FB_STR_DUPLICATE_PARAMETER_NAME_COLON as string = "duplicate parameter nam
 const FB_STR_FUNCTION_BODY_IS_EMPTY as string = "function body is empty"
 const FB_STR_FAILED_TO_PARSE_USER_FUNCTION_BODY as string = "failed to parse user function body"
 const FB_STR_UNEXPECTED_INPUT as string = "unexpected characters"
-const FB_STR_INTERNAL_UNARY_OP as string = "internal unary op"
-const FB_STR_INTERNAL_BINARY_OP as string = "internal binary op"
 const FB_STR_INTERNAL_EVAL_ERROR as string = "internal eval error"
 const FB_STR_NUMERIC_ERROR_IN_POWER_OPERATION as string = "numeric error in power operation"
 const FB_STR_NUMERIC_ERROR_IN_EXPRESSION as string = "numeric error in expression"
@@ -324,8 +322,6 @@ const FB_STR_INTERNAL_ERROR_IN_AGGREGATE_BUILTIN as string = "internal error in 
 const FB_STR_INTERNAL_ERROR_IN_SCALAR_BINARY_BUILTIN as string = "internal error in scalar binary builtin"
 const FB_STR_INTERNAL_ERROR_IN_UNARY_MATH_BUILTIN as string = "internal error in unary math builtin"
 const FB_STR_UNEXPECTED_TOKEN_AFTER_EXPRESSION as string = "unexpected token after expression"
-const FB_STR_SCALAR_ONLY_EXPRESSION_ENCOUNTERED_NON as string = "scalar-only expression encountered non-scalar value"
-const FB_STR_PARSE_FAILED as string = "parse failed"
 const FB_STR_DEFINED as string = "defined "
 const FB_STR_UNKNOWN_VARIABLE_COLON as string = "unknown variable: "
 const FB_STR_USER_DEFINED_FUNCTION_COLON as string = "user-defined function: "
@@ -1155,12 +1151,15 @@ private sub ValueSetTimeMs(byref v as EvalValue, byval totalMs as SmInt)
   erase v.arr
 end sub
 
+declare function TryAddSmInt(byval a as SmInt, byval b as SmInt, byref outV as SmInt) as Boolean
+declare function TrySubSmInt(byval a as SmInt, byval b as SmInt, byref outV as SmInt) as Boolean
+
 private function TryAddTimeMsChecked(byval a as SmInt, byval b as SmInt, byref outMs as SmInt) as Boolean
-  return TryRoundHalfUpFloatToSmInt(SmCFloat(a) + SmCFloat(b), outMs)
+  return TryAddSmInt(a, b, outMs)
 end function
 
 private function TrySubTimeMsChecked(byval a as SmInt, byval b as SmInt, byref outMs as SmInt) as Boolean
-  return TryRoundHalfUpFloatToSmInt(SmCFloat(a) - SmCFloat(b), outMs)
+  return TrySubSmInt(a, b, outMs)
 end function
 
 private function ScalarHasRenderRational(byref sv as ScalarValue) as Boolean
@@ -1475,22 +1474,16 @@ private function ParseErrorTextById(byval id as ParseErrorId) as String
     case PARSE_ERR_INVALID_HEX_LITERAL: return FB_STR_INVALID_HEX_LITERAL
     case PARSE_ERR_INVALID_BINARY_LITERAL: return FB_STR_INVALID_BINARY_LITERAL
     case PARSE_ERR_INVALID_OCTAL_LITERAL: return FB_STR_INVALID_OCTAL_LITERAL
-    case PARSE_ERR_INTERNAL_UNARY_OP: return FB_STR_INTERNAL_UNARY_OP
-    case PARSE_ERR_INTERNAL_BINARY_OP: return FB_STR_INTERNAL_BINARY_OP
     case PARSE_ERR_INTERNAL_EVAL_ERROR: return FB_STR_INTERNAL_EVAL_ERROR
     case PARSE_ERR_NUMERIC_ERROR_IN_POWER_OPERATION: return FB_STR_NUMERIC_ERROR_IN_POWER_OPERATION
     case PARSE_ERR_NUMERIC_ERROR_IN_EXPRESSION: return FB_STR_NUMERIC_ERROR_IN_EXPRESSION
     case PARSE_ERR_USER_FUNCTION_CALL_STACK_OVERFLOW: return FB_STR_USER_FUNCTION_CALL_STACK_OVERFLOW
-    case PARSE_ERR_MAX_EVALUATION_DEPTH_REACHED: _
-      return FB_STR_MAX_EVALUATION_DEPTH_REACHED & " (" & ltrim(str(BOUND_EVAL_DEPTH_MAX)) & ")"
     case PARSE_ERR_INVALID_NUMERIC_LITERAL: return FB_STR_INVALID_NUMERIC_LITERAL
     case PARSE_ERR_PERCENTAGE_REQUIRES_SCALAR_VALUE: return FB_STR_PERCENTAGE_REQUIRES_SCALAR_VALUE
     case PARSE_ERR_INTERNAL_AGGREGATE_BUILTIN: return FB_STR_INTERNAL_ERROR_IN_AGGREGATE_BUILTIN
     case PARSE_ERR_INTERNAL_SCALAR_BINARY_BUILTIN: return FB_STR_INTERNAL_ERROR_IN_SCALAR_BINARY_BUILTIN
     case PARSE_ERR_INTERNAL_UNARY_MATH_BUILTIN: return FB_STR_INTERNAL_ERROR_IN_UNARY_MATH_BUILTIN
     case PARSE_ERR_UNEXPECTED_TOKEN_AFTER_EXPRESSION: return FB_STR_UNEXPECTED_TOKEN_AFTER_EXPRESSION
-    case PARSE_ERR_SCALAR_ONLY_EXPRESSION_ENCOUNTERED_NON: return FB_STR_SCALAR_ONLY_EXPRESSION_ENCOUNTERED_NON
-    case PARSE_ERR_PARSE_FAILED: return FB_STR_PARSE_FAILED
     case PARSE_ERR_UNEXPECTED_TOKEN: return FB_STR_UNEXPECTED_TOKEN
     case PARSE_ERR_UNEXPECTED_INPUT: return FB_STR_UNEXPECTED_INPUT
     case PARSE_ERR_CANNOT_ASSIGN_TO_AN_ARRAY_SLICE: return FB_STR_CANNOT_ASSIGN_TO_AN_ARRAY_SLICE
@@ -3320,24 +3313,12 @@ private function FormatRadixScalar(byval n as SmFloat, byval radix as Integer, b
   return TRUE
 end function
 
-private function FormatHexScalar(byval n as SmFloat, byref outText as String, byval asUnsigned as Boolean = FALSE) as Boolean
-  return FormatRadixScalar(n, 16, outText, asUnsigned)
-end function
-
 private function FormatHexSmUInt(byval u as SmUInt) as String
   return FB_STR_PREFIX_HEX & Hex(u)
 end function
 
-private function FormatBinScalar(byval n as SmFloat, byref outText as String, byval asUnsigned as Boolean = FALSE) as Boolean
-  return FormatRadixScalar(n, 2, outText, asUnsigned)
-end function
-
 private function FormatBinSmUInt(byval u as SmUInt) as String
   return FB_STR_PREFIX_BIN & Bin(u)
-end function
-
-private function FormatOctScalar(byval n as SmFloat, byref outText as String, byval asUnsigned as Boolean = FALSE) as Boolean
-  return FormatRadixScalar(n, 8, outText, asUnsigned)
 end function
 
 private function FormatOctSmUInt(byval u as SmUInt) as String
@@ -3355,7 +3336,7 @@ private function TryFormatScalarByRenderBase(byref sv as ScalarValue, byval rend
         outText = FormatSignedMagnitudeBase(sv.exactInt, 16, asUnsigned)
         return TRUE
       end if
-      return FormatHexScalar(sv.scalar, outText, asUnsigned)
+      return FormatRadixScalar(sv.scalar, 16, outText, asUnsigned)
     case 8
       if sv.exactUIntValid then
         outText = FormatOctSmUInt(sv.exactUInt)
@@ -3365,7 +3346,7 @@ private function TryFormatScalarByRenderBase(byref sv as ScalarValue, byval rend
         outText = FormatSignedMagnitudeBase(sv.exactInt, 8, asUnsigned)
         return TRUE
       end if
-      return FormatOctScalar(sv.scalar, outText, asUnsigned)
+      return FormatRadixScalar(sv.scalar, 8, outText, asUnsigned)
     case 2
       if sv.exactUIntValid then
         outText = FormatBinSmUInt(sv.exactUInt)
@@ -3375,7 +3356,7 @@ private function TryFormatScalarByRenderBase(byref sv as ScalarValue, byval rend
         outText = FormatSignedMagnitudeBase(sv.exactInt, 2, asUnsigned)
         return TRUE
       end if
-      return FormatBinScalar(sv.scalar, outText, asUnsigned)
+      return FormatRadixScalar(sv.scalar, 2, outText, asUnsigned)
     case FB_RENDER_BASE_PLAIN_DEC
       if sv.exactUIntValid then
         outText = FormatPlainDecimalSmUInt(sv.exactUInt)
@@ -4745,19 +4726,7 @@ private sub SetTooManyValuesError(byref fnName as String)
   SetParseError(fnName & FB_STR_PAR_PRODUCES_TOO_MANY_VALUES)
 end sub
 
-private function CmpSignMagnitudeInt(byval aNeg as Boolean, byval aMag as SmUInt, byval bNeg as Boolean, byval bMag as SmUInt) as Integer
-  if aNeg <> bNeg then
-    if aNeg then return -1
-    return 1
-  end if
-  if aMag = bMag then return 0
-  if aNeg then
-    if aMag > bMag then return -1
-    return 1
-  end if
-  if aMag < bMag then return -1
-  return 1
-end function
+declare function CmpSignMagnitude(byval aNeg as Boolean, byval aMag as SmUInt, byval bNeg as Boolean, byval bMag as SmUInt) as Integer
 
 private function TryAbsDiffSignMagnitude(byval aNeg as Boolean, byval aMag as SmUInt, byval bNeg as Boolean, byval bMag as SmUInt, byref dist as SmUInt) as Boolean
   if aNeg = bNeg then
@@ -4773,7 +4742,7 @@ end function
 
 ' Returns 0 for an empty span, or SM_UINT_MAX when the distance does not fit SmUInt.
 private function EstimateRangeItemCountSignMag(byval startNeg as Boolean, byval startMag as SmUInt, byval stopNeg as Boolean, byval stopMag as SmUInt, byval stepNeg as Boolean, byval stepMag as SmUInt) as SmUInt
-  dim startVsStop as Integer = CmpSignMagnitudeInt(startNeg, startMag, stopNeg, stopMag)
+  dim startVsStop as Integer = CmpSignMagnitude(startNeg, startMag, stopNeg, stopMag)
   if stepNeg = FALSE then
     if startVsStop >= 0 then return SmCUInt(0)
   elseif startVsStop <= 0 then
@@ -5692,6 +5661,12 @@ type NestParamsState
   oldExists(any) as Boolean
   oldValues(any) as EvalValue
   paramsBound as Boolean
+  '' Named ROOT/UDF hide currently bound caller params so the body sees globals.
+  hiddenNames(any) as String
+  hiddenExists(any) as Boolean
+  hiddenValues(any) as EvalValue
+  hiddenCount as Integer
+  hiddenBound as Boolean
 end type
 
 type NestMemoState
@@ -6026,6 +6001,110 @@ private sub UnbindParamsShadow(paramNames() as string, byval paramBase as Intege
   next i
 end sub
 
+private function NestParamsHaveName(byval params as NestParamsState ptr, byref canon as String) as Boolean
+  if params = 0 then return FALSE
+  if params->paramsBound = FALSE then return FALSE
+  dim i as Integer
+  for i = 0 to params->pCount - 1
+    if LowerIdentCopyIfNeeded(params->paramNames(i)) = canon then return TRUE
+  next i
+  return FALSE
+end function
+
+private function NestHiddenHasName(byval params as NestParamsState ptr, byref canon as String) as Boolean
+  if params = 0 then return FALSE
+  dim i as Integer
+  for i = 0 to params->hiddenCount - 1
+    if LowerIdentCopyIfNeeded(params->hiddenNames(i)) = canon then return TRUE
+  next i
+  return FALSE
+end function
+
+'' Outermost bound frame that saved this name holds the global snapshot.
+private function NestFindOutermostBoundParam(byref canon as String, byref outParams as NestParamsState ptr, byref outIdx as Integer) as Boolean
+  dim i as Integer
+  for i = 0 to nestStack.Depth() - 1
+    dim frBase as NestFrameBase ptr = cast(NestFrameBase ptr, nestStack.At(i))
+    dim params as NestParamsState ptr = NestParamsOf(frBase)
+    if NestParamsHaveName(params, canon) then
+      dim p as Integer
+      for p = 0 to params->pCount - 1
+        if LowerIdentCopyIfNeeded(params->paramNames(p)) = canon then
+          outParams = params
+          outIdx = p
+          return TRUE
+        end if
+      next p
+    end if
+  next i
+  return FALSE
+end function
+
+private sub NestHideOuterCallableParams(byval params as NestParamsState ptr)
+  if params = 0 then exit sub
+  if params->hiddenBound then return
+  params->hiddenCount = 0
+  dim i as Integer
+  for i = 0 to nestStack.Depth() - 1
+    dim frBase as NestFrameBase ptr = cast(NestFrameBase ptr, nestStack.At(i))
+    dim outer as NestParamsState ptr = NestParamsOf(frBase)
+    if outer <> 0 andalso outer->paramsBound then
+      dim p as Integer
+      for p = 0 to outer->pCount - 1
+        dim canon as String = LowerIdentCopyIfNeeded(outer->paramNames(p))
+        if NestHiddenHasName(params, canon) = FALSE then
+          dim n as Integer = params->hiddenCount
+          if n = 0 then
+            redim params->hiddenNames(0 to 0)
+            redim params->hiddenExists(0 to 0)
+            redim params->hiddenValues(0 to 0)
+          else
+            redim preserve params->hiddenNames(0 to n)
+            redim preserve params->hiddenExists(0 to n)
+            redim preserve params->hiddenValues(0 to n)
+          end if
+          params->hiddenNames(n) = outer->paramNames(p)
+          dim vIdx as Integer = FindVariableIndex(canon)
+          if vIdx >= 0 then
+            params->hiddenExists(n) = TRUE
+            ValueAssignEval(params->hiddenValues(n), variables(vIdx).value)
+          else
+            params->hiddenExists(n) = FALSE
+          end if
+          dim outerParams as NestParamsState ptr = 0
+          dim outerIdx as Integer = 0
+          if NestFindOutermostBoundParam(canon, outerParams, outerIdx) then
+            if outerParams->oldExists(outerIdx) then
+              SetVariable(canon, outerParams->oldValues(outerIdx))
+            else
+              dim vx as Integer = FindVariableIndex(canon)
+              if vx >= 0 then RemoveVariableAtIndex(vx)
+            end if
+          end if
+          params->hiddenCount = n + 1
+        end if
+      next p
+    end if
+  next i
+  params->hiddenBound = TRUE
+end sub
+
+private sub NestRestoreHiddenOuterParams(byval params as NestParamsState ptr)
+  if params = 0 then exit sub
+  if params->hiddenBound = FALSE then return
+  dim i as Integer
+  for i = 0 to params->hiddenCount - 1
+    if params->hiddenExists(i) then
+      SetVariable(params->hiddenNames(i), params->hiddenValues(i))
+    else
+      dim vx as Integer = FindVariableIndex(params->hiddenNames(i))
+      if vx >= 0 then RemoveVariableAtIndex(vx)
+    end if
+  next i
+  params->hiddenBound = FALSE
+  params->hiddenCount = 0
+end sub
+
 private sub NestBindParamsState(byval params as NestParamsState ptr)
   if params = 0 then exit sub
   if params->paramsBound then return
@@ -6039,12 +6118,19 @@ end sub
 
 private sub NestUnbindParamsState(byval params as NestParamsState ptr)
   if params = 0 then exit sub
-  if params->paramsBound = FALSE then return
-  UnbindParamsShadow(params->paramNames(), 0, params->pCount, params->oldExists(), params->oldValues())
-  params->paramsBound = FALSE
+  if params->paramsBound then
+    UnbindParamsShadow(params->paramNames(), 0, params->pCount, params->oldExists(), params->oldValues())
+    params->paramsBound = FALSE
+  end if
+  NestRestoreHiddenOuterParams(params)
 end sub
 
 private sub NestBindFrameParams(byval frBase as NestFrameBase ptr)
+  if frBase <> 0 then
+    if frBase->kind = NEST_KIND_UDF orelse frBase->kind = NEST_KIND_ROOT then
+      NestHideOuterCallableParams(NestParamsOf(frBase))
+    end if
+  end if
   NestBindParamsState(NestParamsOf(frBase))
 end sub
 
@@ -6115,6 +6201,8 @@ end sub
 
 private sub NestFillParamsState(byval params as NestParamsState ptr, paramNames() as string, byval paramBase as Integer, args() as EvalValue, byval argBase as Integer, byval pCount as Integer)
   params->pCount = pCount
+  params->hiddenBound = FALSE
+  params->hiddenCount = 0
   if pCount <= 0 then exit sub
   redim params->paramNames(0 to pCount - 1)
   redim params->args(0 to pCount - 1)
@@ -7238,12 +7326,6 @@ private function TryMultipleQuotient(byval x as SmFloat, byval x_mult as SmFloat
   return TRUE
 end function
 
-'' True when x is within tolerance of N*x_mult for integer N (quotient test; avoids x-n*m cancellation on large |x|).
-private function IsMultipleOf(byval x as SmFloat, byval x_mult as SmFloat) as Boolean
-  dim n as SmFloat
-  return TryMultipleQuotient(x, x_mult, n)
-end function
-
 '' k = round(x / (pi/2)) when x is a multiple of pi/2; FALSE if not or |k| is out of trig range.
 private function TryTrigHalfPiQuotient(byval x as SmFloat, byref outK as SmInt) as Boolean
   dim q as SmFloat
@@ -7267,7 +7349,8 @@ end function
 private function CalcSin(byval x as SmFloat) as SmFloat
   if x = 0.0 then return 0.0
   if IsNonFiniteValue(x) then return LibSin(x)
-  if IsMultipleOf(x, FB_PI_VAL) then return 0.0
+  dim multipleN as SmFloat
+  if TryMultipleQuotient(x, FB_PI_VAL, multipleN) then return 0.0
   dim k as SmInt
   if TryTrigHalfPiQuotient(x, k) then
     dim r as SmInt = k mod 4
@@ -7296,7 +7379,8 @@ end function
 private function CalcTan(byval x as SmFloat) as SmFloat
   if x = 0.0 then return 0.0
   if IsNonFiniteValue(x) then return LibTan(x)
-  if IsMultipleOf(x, FB_PI_VAL) then return 0.0
+  dim multipleN as SmFloat
+  if TryMultipleQuotient(x, FB_PI_VAL, multipleN) then return 0.0
   dim k as SmInt
   if TryTrigHalfPiQuotient(x, k) andalso (k mod 2) <> 0 then
     if k > 0 then return 1.0/0.0
@@ -7448,7 +7532,6 @@ declare function TryNormalizeUnaryScalarInput(byref inV as EvalValue, byref outS
 declare function TryCartFromPolarScalars(byval rMag as SmFloat, byval rAng as SmFloat, byref outV as EvalValue) as Boolean
 declare function TryCartFromRealPolarPair(byref rMagSv as ScalarValue, byref rAngSv as ScalarValue, byref fnName as String, byref outV as EvalValue) as Boolean
 declare function TryBuiltinPolarCart(byval fnId as Integer, byref fnName as String, args() as EvalValue, byref outV as EvalValue) as Boolean
-declare function ApplyUnaryFunction(byref fn as String, byref v as EvalValue, byref outV as EvalValue) as Boolean
 declare function TryQuotExactSmInt(byval num as SmInt, byval den as SmInt, byref quo as SmInt) as Boolean
 declare function TryQuotExactSmUInt(byval num as SmUInt, byval den as SmUInt, byref quo as SmUInt) as Boolean
 declare function RelCloseFloat(byval a as SmFloat, byval b as SmFloat) as Boolean
@@ -7712,11 +7795,6 @@ private function TryBuiltinPolarCart(byval fnId as Integer, byref fnName as Stri
     return TryCartFromRealPolarPair(args(0).scalarValue, args(1).scalarValue, fnName, outV)
   end if
   return FALSE
-end function
-
-private function ApplyUnaryFunction(byref fn as String, byref v as EvalValue, byref outV as EvalValue) as Boolean
-  dim fnId as Integer = TryFindBuiltinFunctionId(fn)
-  return MapUnaryEvalValueById(fnId, v, outV)
 end function
 
 private function TryQuotExactSmInt(byval num as SmInt, byval den as SmInt, byref quo as SmInt) as Boolean
@@ -8051,9 +8129,16 @@ private function TryApplyExactIntegerMultiplicationFromProduct(byref leftS as Sc
   return FALSE
 end function
 
-'' Unary minus on exact SmInt/SmUInt/complex scalars (avoids float multiply for large magnitudes).
+'' Unary minus on time, exact SmInt/SmUInt, and complex scalars (avoids float multiply for large magnitudes).
 private function TryNegateEvalScalarUnary(byref v as EvalValue, byref outV as EvalValue) as Boolean
   if v.kind <> VK_SCALAR then return FALSE
+  if ScalarIsTime(v.scalarValue) then
+    dim timeMs as SmInt = TimeTotalMsFromScalarValue(v.scalarValue)
+    '' Most-negative millisecond total cannot be negated in SmInt; caller reports overflow.
+    if timeMs = SM_INT_MIN then return FALSE
+    ValueSetTimeMs(outV, -timeMs)
+    return TRUE
+  end if
   if TryNegateExactComplexScalar(v.scalarValue, outV) then return TRUE
   if Parser_SupportComplexNumbers andalso ScalarHasNonzeroImaginaryPart(v.scalarValue) then
     ' Complex scalar: don't fall through to plain SmInt/SmUInt negation
@@ -9289,6 +9374,19 @@ private function ArgsContainNonFinite(args() as EvalValue) as Boolean
   return FALSE
 end function
 
+private function ArgsContainNonFiniteCartesian(args() as EvalValue) as Boolean
+  dim argIdx as Integer = lbound(args)
+  dim elemIdx as Integer = -1
+  dim sv as ScalarValue
+  dim ar as SmFloat, ai as SmFloat
+  while ArgScalarValueWalkNext(args(), argIdx, elemIdx, sv)
+    ScalarLoadCartesian(sv, ar, ai)
+    if IsNonFiniteValue(ar) then return TRUE
+    if Parser_SupportComplexNumbers andalso IsNonFiniteValue(ai) then return TRUE
+  wend
+  return FALSE
+end function
+
 private function ScalarIntegerRepresentableForFormat(byref sv as ScalarValue, byval allowNonFiniteForFormat as Boolean) as Boolean
   dim ar as SmFloat, ai as SmFloat
   ScalarLoadCartesian(sv, ar, ai)
@@ -9298,7 +9396,7 @@ private function ScalarIntegerRepresentableForFormat(byref sv as ScalarValue, by
   else
     if (sv.exactIntValid = FALSE) andalso (sv.exactUIntValid = FALSE) then
       dim tmpRe as String
-      if FormatHexScalar(ar, tmpRe, TRUE) = FALSE then return FALSE
+      if FormatRadixScalar(ar, 16, tmpRe, TRUE) = FALSE then return FALSE
     end if
   end if
 
@@ -9347,7 +9445,7 @@ private function ValidateBuiltinCallArgs(byval fnId as Integer, byref fnName as 
   if HasBuiltinFlag(fnId, BUILTIN_FLAG_NON_CALCULATING) then
     return TRUE
   end if
-  if HasBuiltinFlag(fnId, BUILTIN_FLAG_FINITE_REQUIRED) andalso ArgsContainNonFinite(args()) then
+  if HasBuiltinFlag(fnId, BUILTIN_FLAG_FINITE_REQUIRED) andalso ArgsContainNonFiniteCartesian(args()) then
     SetNumericErrorInFunction(fnName)
     return FALSE
   end if
@@ -12111,11 +12209,17 @@ private function TryHandleBuiltinArrayTransform(byval fnId as Integer, byref fnN
       return TRUE
     case FUNC_UNPACK
       if ubound(args) = 0 then
-        outV = args(0)
+        if args(0).kind = VK_ARRAY andalso ValueArrayLen(args(0)) = 1 then
+          EvalScalarFromScalarValue(args(0).arr(lbound(args(0).arr)), outV)
+        else
+          outV = args(0)
+        end if
       else
         c = CollectArgsAsScalarValues(args(), vals())
         if c <= 0 then
           ValueInitArrayLike(outV, 0, -1)
+        elseif c = 1 then
+          EvalScalarFromScalarValue(vals(0), outV)
         else
           ValueSetArrayFromScalarValues(outV, vals())
         end if
@@ -12166,6 +12270,12 @@ private function TryHandleBuiltinScalarBinary(byval fnId as Integer, byref fnNam
         SetScalarValuesError(fnName)
         return TRUE
       end if
+      if Parser_SupportComplexNumbers then
+        if EvalValueHasNonzeroImaginary(args(0)) orelse EvalValueHasNonzeroImaginary(args(1)) then
+          SetParseErrorById(PARSE_ERR_INCOMPATIBLE_OPERANDS)
+          return TRUE
+        end if
+      end if
       ValueSetScalarMaybeExact(outV, args(0).scalar + (args(1).scalar - args(0).scalar) * rnd)
       return TRUE
     case FUNC_CLAMP
@@ -12207,7 +12317,7 @@ private function TryHandleBuiltinSpecialScalars(byval fnId as Integer, byref fn 
       if Parser_SupportComplexNumbers then
         if EvalValueHasNegativeIntegerFact(args(0)) then
           SetNonNegativeIntegerError(fnName)
-        elseif ApplyUnaryFunction(fn, args(0), outV) = FALSE then
+        elseif MapUnaryEvalValueById(TryFindBuiltinFunctionId(fn), args(0), outV) = FALSE then
           SetNumericErrorInFunction(fnName)
         end if
       elseif args(0).kind = VK_ARRAY then
@@ -12276,7 +12386,7 @@ private function TryHandleBuiltinDegRad(byval fnId as Integer, byref fn as Strin
     return TRUE
   end if
   if ubound(args) = 0 then
-    if ApplyUnaryFunction(fn, args(0), outV) = FALSE then SetNumericErrorInFunction(fnName)
+    if MapUnaryEvalValueById(TryFindBuiltinFunctionId(fn), args(0), outV) = FALSE then SetNumericErrorInFunction(fnName)
     return TRUE
   end if
   dim angleVals() as ScalarValue
@@ -12319,7 +12429,7 @@ private function TryDispatchBuiltinCall(byval fnId as Integer, byref fnName as S
     case BC_DEG_RAD
       return TryHandleBuiltinDegRad(fnId, fn, fnName, args(), outV)
     case BC_UNARY_MATH
-      if ApplyUnaryFunction(fn, args(0), outV) = FALSE then SetNumericErrorInFunction(fnName)
+      if MapUnaryEvalValueById(TryFindBuiltinFunctionId(fn), args(0), outV) = FALSE then SetNumericErrorInFunction(fnName)
       return TRUE
     case else
       return FALSE
@@ -13164,6 +13274,11 @@ private function ApplyOneUnaryPrefixOp(byval op as UByte, byref v as EvalValue) 
   case CHAR_MINUS
     dim outV as EvalValue
     if TryNegateEvalScalarUnary(v, outV) then return outV
+    if v.kind = VK_SCALAR andalso ScalarIsTime(v.scalarValue) then
+      '' Time unary minus already handled ordinary durations; remaining case is SmInt overflow.
+      SetParseErrorById(PARSE_ERR_INCOMPATIBLE_OPERANDS)
+      return v
+    end if
     if Parser_SupportComplexNumbers andalso v.kind = VK_SCALAR then
       ' Unary '-' on a complex-capable scalar must negate both components directly.
       ' This avoids NaN/Inf component loss in the generic *(-1) fallback.
