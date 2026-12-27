@@ -299,26 +299,41 @@ function GetCurrentScintilla() as HWND
   return nppData._scintillaSecondHandle
 end function
 
-function GetScintillaLineText(byval hScintilla as HWND, byval lineIdx as integer) as string
-  dim as integer lineBufLen, iStart, iEnd, lineContentLen
-  dim as zstring ptr pLineBuf
+const SCI_LINE_BUF_DEFAULT = 256
+
+'' Reuse pBuf across lines. Grow it when the current line does not fit.
+'' The caller owns pBuf and frees it after the loop.
+function GetScintillaLineText(byval hScintilla as HWND, byval lineIdx as integer, byref pBuf as zstring ptr, byref bufCap as integer) as string
+  dim as integer lineBufLen, iStart, iEnd, lineContentLen, needCap
+  dim as zstring ptr pNew
   dim as string sLine
+
+  if pBuf <> 0 then pBuf[0] = 0
 
   lineBufLen = SendMessageW(hScintilla, SCI_LINELENGTH, lineIdx, 0)
   if lineBufLen <= 0 then return ""
+
+  needCap = lineBufLen + 1
+  if needCap < SCI_LINE_BUF_DEFAULT then needCap = SCI_LINE_BUF_DEFAULT
+  if (pBuf = 0) orelse (bufCap < lineBufLen + 1) then
+    pNew = callocate(needCap)
+    if pNew = 0 then return ""
+    if pBuf <> 0 then deallocate(pBuf)
+    pBuf = pNew
+    bufCap = needCap
+  end if
+
   iStart = SendMessageW(hScintilla, SCI_POSITIONFROMLINE, lineIdx, 0)
   iEnd = SendMessageW(hScintilla, SCI_GETLINEENDPOSITION, lineIdx, 0)
   lineContentLen = iEnd - iStart
 
-  pLineBuf = callocate(lineBufLen + 1)
-  SendMessageW(hScintilla, SCI_GETLINE, lineIdx, cast(LPARAM, pLineBuf))
+  SendMessageW(hScintilla, SCI_GETLINE, lineIdx, cast(LPARAM, pBuf))
   if lineContentLen < lineBufLen then
-    pLineBuf[lineContentLen] = 0
+    pBuf[lineContentLen] = 0
   else
-    pLineBuf[lineBufLen] = 0
+    pBuf[lineBufLen] = 0
   end if
-  sLine = *pLineBuf
-  deallocate(pLineBuf)
+  sLine = *pBuf
   return sLine
 end function
 
@@ -339,27 +354,31 @@ function DisplayTextFromEval(byref sLine as string) as string
 end function
 
 function GetEolAnnotationText(byval hScintilla as HWND, byval lineIdx as integer) as string
-  dim as integer nLen, nGot, nAlloc
+  dim as integer nLen, nGot
   dim as zstring ptr pBuf
   dim as string sText
   if (hScintilla = 0) orelse (lineIdx < 0) then return ""
   nLen = SendMessageW(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, 0)
-  if nLen < 0 then nLen = 0
-  if nLen > 65536 then nLen = 65536
-  nAlloc = nLen
-  if nAlloc < 1 then nAlloc = 4096
-  pBuf = callocate(nAlloc + 1)
-  if pBuf = 0 then return ""
-  nGot = SendMessageW(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, cast(LPARAM, pBuf))
-  if nGot <= 0 then
+  if nLen <= 0 then return ""
+  ' Allocate the queried byte length. A silent clamp would let GETTEXT write past the buffer.
+  do
+    pBuf = callocate(nLen + 1)
+    if pBuf = 0 then return ""
+    nGot = SendMessageW(hScintilla, SCI_EOLANNOTATIONGETTEXT, lineIdx, cast(LPARAM, pBuf))
+    if nGot <= 0 then
+      deallocate(pBuf)
+      return ""
+    end if
+    if nGot <= nLen then
+      pBuf[nGot] = 0
+      sText = *pBuf
+      deallocate(pBuf)
+      return sText
+    end if
+    ' Annotation grew between the length query and the copy; retry with the new length.
     deallocate(pBuf)
-    return ""
-  end if
-  if nGot > nAlloc then nGot = nAlloc
-  pBuf[nGot] = 0
-  sText = *pBuf
-  deallocate(pBuf)
-  return sText
+    nLen = nGot
+  loop
 end function
 
 function LineFromClientY(byval hScintilla as HWND, byval y as integer) as integer
@@ -584,6 +603,8 @@ sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as int
   dim as HWND hScintilla = GetCurrentScintilla()
   dim as integer i, nLines, oldMask, oldCount, firstChanged
   dim as integer maxContentLen = 0, padding = 0, lineLen
+  dim as integer lineBufCap = 0
+  dim as zstring ptr pLineBuf = 0
   dim as boolean cacheOk
   dim as RawResult raw
   dim as string sLine
@@ -607,13 +628,16 @@ sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as int
     elseif oldCount = nLines then
       firstChanged = -1
       for i = 0 to nLines - 1
-        sLine = GetScintillaLineText(hScintilla, i)
+        sLine = GetScintillaLineText(hScintilla, i, pLineBuf, lineBufCap)
         if sLine <> g_cachedLineText(i) then
           firstChanged = i
           exit for
         end if
       next i
-      if firstChanged < 0 then exit sub
+      if firstChanged < 0 then
+        if pLineBuf <> 0 then deallocate(pLineBuf)
+        exit sub
+      end if
     end if
   end if
 
@@ -635,12 +659,15 @@ sub UpdateAnnotations(byval forceFull as boolean = FALSE, byval startLine as int
   next i
 
   for i = firstChanged to nLines - 1
-    sLine = GetScintillaLineText(hScintilla, i)
+    sLine = GetScintillaLineText(hScintilla, i, pLineBuf, lineBufCap)
     lineLen = Len(sLine)
     if lineLen > maxContentLen then maxContentLen = lineLen
     g_cachedLineText(i) = sLine
     g_cachedResult(i) = DisplayTextFromEval(sLine)
   next i
+  if pLineBuf <> 0 then deallocate(pLineBuf)
+  pLineBuf = 0
+  lineBufCap = 0
 
   ' separate loop for quick annotations update
   for i = firstChanged to nLines - 1
